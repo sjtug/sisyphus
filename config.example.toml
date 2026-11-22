@@ -1,0 +1,56 @@
+interval = 10
+log_level = "info"
+concurrent_limit = 5
+checkpoint = "/var/lib/mirror/sisyphus/checkpoint.json"
+exporter_address = ":8081"
+
+[json_api]
+address = "172.31.0.1:7001"
+unix_socket = "/run/sisyphus/sisyphus.sock"
+
+[executor]
+backend = "systemd"
+
+[executor.systemd]
+unit_template = "sisyphus-sync@.service"
+slice = "sisyphus-sync.slice"
+runs_dir = "/var/lib/mirror/sisyphus/runs"
+stop_on_exit = false
+metrics_poll_interval = 15
+record_missing_grace = 30
+
+[defaults.sync]
+retry = 5
+retry_interval = 60
+
+[presets.sync.rsync_common]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+
+[presets.sync.rsync_common.env]
+ignore_vanish = true
+
+# example/rsync
+[[repos]]
+name = "example/rsync"
+
+[repos.sync]
+presets = ["rsync_common"]
+interval = 3600
+source = "rsync://rsync.example.org/repo/"
+path = "/srv/mirror/example/rsync"
+
+[repos.serve]
+mode = "default"
+no_redir_http = true
+
+# example-external
+[[repos]]
+name = "example-external"
+
+[repos.sync]
+type = "external"
+
+[repos.serve]
+mode = "redir"
+target = "https://upstream.example.org/example-external"

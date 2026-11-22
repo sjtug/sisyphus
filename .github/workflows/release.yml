@@ -1,0 +1,23 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --package sisyphus
+      - name: Create archive
+        run: tar -czf sisyphus-x86_64-linux.tar.gz -C target/release sisyphus
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: sisyphus-x86_64-linux.tar.gz

@@ -1,0 +1,70 @@
+#compdef sisyphus
+
+_sisyphus() {
+    local -a commands
+    commands=(
+        'serve:Run the Sisyphus scheduling daemon, HTTP API, and Prometheus exporter'
+        'exec:Resolve a repository from TOML config and exec its sync script in place'
+        'record:Write a durable completion record for a systemd sync job'
+        'ctl:Inspect and control a running Sisyphus daemon over its admin Unix socket'
+    )
+
+    _arguments -C \
+        '(-v -V --version)'{-v,-V,--version}'[Print version information]' \
+        '(-c --conf --config)'{-c,--conf,--config}'[Path to canonical TOML config]:config file:_files -g "*.toml"' \
+        '1: :->command' \
+        '*::arg:->args'
+
+    case "$state" in
+        command)
+            _describe -t commands 'sisyphus command' commands
+            ;;
+        args)
+            case "$words[1]" in
+                ctl)
+                    local -a ctl_commands
+                    ctl_commands=(
+                        'status:Show manager overview or a specific worker status'
+                        'start:Trigger an immediate sync for a worker'
+                        'stop:Stop an active, queued, or retrying worker'
+                        'restart:Stop and re-trigger a worker'
+                        'reload:Reload configuration from disk'
+                        'pause:Pause scheduling of new sync jobs'
+                        'resume:Resume scheduling of sync jobs'
+                        'unit:Print the systemd service unit name for a repository'
+                    )
+                    _arguments \
+                        '--socket[Admin Unix domain socket path]:socket:_files' \
+                        '--url[Optional HTTP base URL]:url:' \
+                        '1: :->ctl_cmd'
+                    if [[ "$state" == ctl_cmd ]]; then
+                        _describe -t commands 'sisyphus ctl command' ctl_commands
+                    fi
+                    ;;
+                exec)
+                    _arguments \
+                        '(-c --config --conf)'{-c,--config,--conf}'[Path to canonical TOML config]:config file:_files -g "*.toml"' \
+                        '--instance[Systemd-encoded instance name]:instance:' \
+                        '--allow-disabled[Allow executing a disabled repository]' \
+                        '1:repository:'
+                    ;;
+                serve)
+                    _arguments \
+                        '(-c --conf --config)'{-c,--conf,--config}'[Path to canonical TOML config]:config file:_files -g "*.toml"' \
+                        '--checkpoint[Override checkpoint file path]:file:_files' \
+                        '--backend[Override execution backend]:backend:(local systemd)' \
+                        '--systemd-template[Override systemd service template]:template:' \
+                        '--systemd-slice[Override systemd slice name]:slice:' \
+                        '--runs-dir[Override durable runlog directory]:dir:_directories' \
+                        '(-j --jsonapi)'{-j,--jsonapi}'[Override JSON API listen address(es)]:addr:' \
+                        '--unix-socket[Override admin Unix socket path]:path:_files' \
+                        '--admin-address[Optional dedicated TCP admin listen address]:addr:' \
+                        '(-e --exporter)'{-e,--exporter}'[Override Prometheus exporter listen address(es)]:addr:' \
+                        '--log-level[Override log level]:level:(error warn info debug trace)'
+                    ;;
+            esac
+            ;;
+    esac
+}
+
+_sisyphus "$@"

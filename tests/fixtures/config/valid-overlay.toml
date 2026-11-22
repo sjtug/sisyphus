@@ -1,0 +1,93 @@
+interval = 10
+log_level = "info"
+concurrent_limit = 4
+
+[defaults.sync]
+type = "shell_script"
+retry = 5
+retry_interval = 60
+
+[defaults.sync.env]
+delete_before = true
+compress = true
+retries_hint = 3
+bwlimit_ratio = 0.75
+origin_tag = "default"
+
+[defaults.serve]
+mode = "default"
+no_redir_http = false
+extra_directives = ["header X-Layer default", "header X-Drop-Me yes"]
+
+[presets.sync.rsync_base]
+script = "/worker-script/rsync.sh"
+interval = 3600
+retry = 4
+
+[presets.sync.rsync_base.env]
+compress = false
+use_ipv6 = true
+keep = 2
+origin_tag = "rsync_base"
+
+[presets.sync.s3_tuned]
+retry = 2
+retry_interval = 30
+rlimit_mem = "2GiB"
+
+[presets.sync.s3_tuned.env]
+use_ipv6 = false
+keep = 5
+origin_tag = "s3_tuned"
+
+[presets.serve.cache_headers]
+no_redir_http = true
+extra_directives = ["header X-Layer cache_headers", "header Cache-Control max-age=60"]
+
+[presets.serve.gateway_override]
+mode = "rsync_gateway"
+s3_bucket = "bucket-preset"
+extra_directives = ["header X-Layer gateway_override"]
+
+[[repos]]
+name = "alpha"
+
+[repos.sync]
+presets = ["rsync_base", "s3_tuned"]
+source = "rsync://example.org/alpha/"
+path = "/srv/mirror/alpha"
+
+[repos.sync.env]
+delete_before = false
+extra_flag = true
+
+[repos.serve]
+presets = ["cache_headers", "gateway_override"]
+
+[[repos]]
+name = "beta"
+
+[repos.sync]
+presets = ["rsync_base"]
+source = "rsync://example.org/beta/"
+path = "/srv/mirror/beta-sync"
+interval = 7200
+
+[repos.serve]
+presets = ["cache_headers"]
+path = "/srv/mirror/beta-public"
+extra_directives = ["header X-Layer repo-beta", "header X-Second two"]
+
+[[repos]]
+name = "gamma-external"
+
+[repos.sync]
+type = "external"
+
+[repos.serve]
+mode = "redir"
+target = "https://upstream.example.org/gamma"
+
+[repos.mirrorz]
+url = "/gamma"
+link_to = "gamma-upstream"

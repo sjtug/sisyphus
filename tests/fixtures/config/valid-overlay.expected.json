@@ -1,0 +1,84 @@
+{
+  "repos": [
+    {
+      "name": "alpha",
+      "sync": {
+        "type": "shell_script",
+        "script": "/worker-script/rsync.sh",
+        "interval": 3600,
+        "retry": 2,
+        "retry_interval": 30,
+        "source": "rsync://example.org/alpha/",
+        "path": "/srv/mirror/alpha",
+        "env": {
+          "delete_before": false,
+          "compress": false,
+          "use_ipv6": false,
+          "retries_hint": 3,
+          "bwlimit_ratio": 0.75,
+          "keep": 5,
+          "origin_tag": "s3_tuned",
+          "extra_flag": true
+        }
+      },
+      "serve": {
+        "mode": "rsync_gateway",
+        "path": "/srv/mirror/alpha",
+        "s3_bucket": "bucket-preset",
+        "no_redir_http": true,
+        "extra_directives": [
+          "header X-Layer gateway_override"
+        ]
+      }
+    },
+    {
+      "name": "beta",
+      "sync": {
+        "type": "shell_script",
+        "script": "/worker-script/rsync.sh",
+        "interval": 7200,
+        "retry": 4,
+        "retry_interval": 60,
+        "source": "rsync://example.org/beta/",
+        "path": "/srv/mirror/beta-sync",
+        "env": {
+          "delete_before": true,
+          "compress": false,
+          "use_ipv6": true,
+          "retries_hint": 3,
+          "bwlimit_ratio": 0.75,
+          "keep": 2,
+          "origin_tag": "rsync_base"
+        }
+      },
+      "serve": {
+        "mode": "default",
+        "path": "/srv/mirror/beta-public",
+        "no_redir_http": true,
+        "extra_directives": [
+          "header X-Layer repo-beta",
+          "header X-Second two"
+        ]
+      }
+    },
+    {
+      "name": "gamma-external",
+      "sync": {
+        "type": "external"
+      },
+      "serve": {
+        "mode": "redir",
+        "target": "https://upstream.example.org/gamma",
+        "no_redir_http": false,
+        "extra_directives": [
+          "header X-Layer default",
+          "header X-Drop-Me yes"
+        ]
+      },
+      "mirrorz": {
+        "url": "/gamma",
+        "link_to": "gamma-upstream"
+      }
+    }
+  ]
+}

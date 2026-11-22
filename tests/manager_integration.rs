@@ -1,0 +1,1108 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use chrono::{Duration as ChronoDuration, Utc};
+use sisyphus::config::{Backend, CliOverrides, Config};
+use sisyphus::http_api::{ApiState, admin_router, exporter_router, public_router};
+use sisyphus::listen::{listen_tcp, listen_unix};
+use sisyphus::manager::{Manager, ManagerStatusSummary};
+use sisyphus::runlog::{RunRecord, load_pending, write_record};
+use sisyphus::systemd::fake::FakeSystemdClient;
+use sisyphus::systemd::{Outcome, SystemdError, UnitState};
+use tempfile::TempDir;
+use tokio::sync::watch;
+use tower::ServiceExt;
+
+fn sisyphus_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_sisyphus")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_record(
+    inv: &str,
+    unit: &str,
+    instance: &str,
+    worker: &str,
+    service_result: &str,
+    exit_code: &str,
+    exit_status: i32,
+    outcome: Outcome,
+) -> RunRecord {
+    let now = Utc::now();
+    RunRecord {
+        invocation_id: inv.to_owned(),
+        unit_name: unit.to_owned(),
+        instance: instance.to_owned(),
+        worker: worker.to_owned(),
+        service_result: service_result.to_owned(),
+        exit_code: exit_code.to_owned(),
+        exit_status,
+        outcome,
+        start_time: Some(now - ChronoDuration::seconds(2)),
+        finish_time: now,
+        duration_ns: 2_000_000_000,
+        cpu_usage_nsec: 100_000_000,
+        io_read_bytes: 1024,
+        io_write_bytes: 2048,
+        memory_peak_bytes: 8 * 1024 * 1024,
+    }
+}
+
+fn systemd_config(tmp: &Path, body: &str) -> (Config, std::path::PathBuf, std::path::PathBuf) {
+    let ckpt = tmp.join("checkpoint.json");
+    let runs = tmp.join("runs");
+    let full = format!(
+        r#"
+interval = 1
+concurrent_limit = 2
+checkpoint = "{ckpt}"
+
+[executor]
+backend = "systemd"
+
+[executor.systemd]
+unit_template = "sisyphus-sync@.service"
+slice = "sisyphus-sync.slice"
+runs_dir = "{runs}"
+record_missing_grace = 1
+
+{body}
+"#,
+        ckpt = ckpt.display(),
+        runs = runs.display(),
+    );
+    let cfg_path = tmp.join("config.toml");
+    fs::write(&cfg_path, &full).unwrap();
+    let cfg = Config::load_file(&cfg_path, &CliOverrides::default()).unwrap();
+    (cfg, cfg_path, runs)
+}
+
+#[tokio::test]
+async fn scheduled_launch_durable_runlog_and_deployment_survival() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path, runs) = systemd_config(
+        tmp.path(),
+        r#"
+[[repos]]
+name = "a/_b"
+[repos.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = 3600
+retry = 2
+retry_interval = 1
+"#,
+    );
+
+    let fake = Arc::new(FakeSystemdClient::new());
+    let mgr1 = Manager::new_systemd(
+        cfg.clone(),
+        Some(cfg_path.clone()),
+        CliOverrides::default(),
+        fake.clone(),
+    )
+    .unwrap();
+
+    // Pre-initialized missing-record counter starts at 0.
+    assert!(
+        mgr1.metrics()
+            .encode_text()
+            .unwrap()
+            .contains("sisyphus_runlog_record_missing_total{worker=\"a/_b\"} 0")
+    );
+
+    // Tick 1 launches a/_b -> sisyphus-sync@a_s__b.service.
+    mgr1.reconcile_once().await.unwrap();
+    assert_eq!(fake.started_units(), vec!["sisyphus-sync@a_s__b.service"]);
+    let inv_id = fake
+        .unit_invocation_id("sisyphus-sync@a_s__b.service")
+        .expect("unit should be active");
+    assert!(!mgr1.summary().worker_status["a/_b"].idle);
+
+    // Simulate sisyphus.service restart mid-run: shutdown() must NOT stop active unit!
+    mgr1.shutdown().await;
+    assert!(fake.stopped_units().is_empty());
+
+    // Manager #2 starts from persisted checkpoint.json and adopts the running unit without double launch.
+    let mgr2 =
+        Manager::new_systemd(cfg, Some(cfg_path), CliOverrides::default(), fake.clone()).unwrap();
+    mgr2.reconcile_once().await.unwrap();
+    assert_eq!(
+        fake.started_units().len(),
+        1,
+        "must not double-launch active unit"
+    );
+    assert!(!mgr2.summary().worker_status["a/_b"].idle);
+    assert_eq!(mgr2.detail().active_workers, 1);
+
+    // Unit exits 0 and ExecStopPost writes durable record.
+    fake.finish_unit(
+        "sisyphus-sync@a_s__b.service",
+        "success",
+        "exited",
+        0,
+        false,
+    );
+    let rec = make_record(
+        &inv_id,
+        "sisyphus-sync@a_s__b.service",
+        "a_s__b",
+        "a/_b",
+        "success",
+        "exited",
+        0,
+        Outcome::Success,
+    );
+    write_record(&runs, &rec).unwrap();
+
+    mgr2.reconcile_once().await.unwrap();
+    assert!(
+        load_pending(&runs).unwrap().is_empty(),
+        "record must be unlinked"
+    );
+    assert!(mgr2.summary().worker_status["a/_b"].idle);
+    assert!(mgr2.summary().worker_status["a/_b"].result);
+    assert_eq!(mgr2.metrics().success_sync_count("a/_b"), 1);
+    assert_eq!(mgr2.metrics().fail_sync_count("a/_b"), 0);
+}
+
+#[tokio::test]
+async fn finished_while_down_record_consumed_after_unit_unloaded() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path, runs) = systemd_config(
+        tmp.path(),
+        r#"
+[[repos]]
+name = "quick-ok"
+[repos.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = 3600
+"#,
+    );
+
+    // Pre-seed checkpoint so quick-ok is NOT immediately due on startup.
+    let old_time = Utc::now() - ChronoDuration::seconds(60);
+    fs::write(
+        tmp.path().join("checkpoint.json"),
+        serde_json::json!({
+            "worker_info": {
+                "quick-ok": {
+                    "last_invoke_time": old_time,
+                    "last_finished": old_time,
+                    "result": false
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Job ran and exited while sisyphus.service was down; systemd unloaded the unit, leaving only runlog.
+    let rec = make_record(
+        "inv-while-down",
+        "sisyphus-sync@quick-ok.service",
+        "quick-ok",
+        "quick-ok",
+        "success",
+        "exited",
+        0,
+        Outcome::Success,
+    );
+    let expected_finish = rec.finish_time;
+    write_record(&runs, &rec).unwrap();
+
+    let fake = Arc::new(FakeSystemdClient::new());
+    let mgr =
+        Manager::new_systemd(cfg, Some(cfg_path), CliOverrides::default(), fake.clone()).unwrap();
+    mgr.reconcile_once().await.unwrap();
+
+    assert!(load_pending(&runs).unwrap().is_empty());
+    assert!(fake.started_units().is_empty());
+    assert_eq!(mgr.metrics().success_sync_count("quick-ok"), 1);
+    let st = &mgr.summary().worker_status["quick-ok"];
+    assert!(st.result);
+    assert!(st.idle);
+    assert_eq!(st.last_finished, expected_finish);
+}
+
+#[tokio::test]
+async fn interleaving_race_and_stale_mismatched_record_do_not_clear_outstanding() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path, runs) = systemd_config(
+        tmp.path(),
+        r#"
+[[repos]]
+name = "slow"
+[repos.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = 1
+"#,
+    );
+
+    let fake = Arc::new(FakeSystemdClient::new());
+    let mgr =
+        Manager::new_systemd(cfg, Some(cfg_path), CliOverrides::default(), fake.clone()).unwrap();
+
+    // Tick 1 launches `slow`.
+    mgr.reconcile_once().await.unwrap();
+    let current_inv = fake
+        .unit_invocation_id("sisyphus-sync@slow.service")
+        .unwrap();
+    assert_eq!(fake.started_units().len(), 1);
+
+    // Drop a stale record for a DIFFERENT invocation ID while `current_inv` is still active.
+    let stale = make_record(
+        "inv-stale-old",
+        "sisyphus-sync@slow.service",
+        "slow",
+        "slow",
+        "exit-code",
+        "exited",
+        1,
+        Outcome::Fail,
+    );
+    write_record(&runs, &stale).unwrap();
+
+    mgr.reconcile_once().await.unwrap();
+    // Stale record must be cleaned up WITHOUT clearing Outstanding or incrementing fail_sync!
+    assert!(load_pending(&runs).unwrap().is_empty());
+    assert!(!mgr.summary().worker_status["slow"].idle);
+    assert_eq!(mgr.metrics().fail_sync_count("slow"), 0);
+    assert_eq!(fake.started_units().len(), 1);
+
+    // Now simulate the interleaving race: unit finishes & writes its record right at list_units.
+    let runs_clone = runs.clone();
+    let inv_clone = current_inv.clone();
+    fake.push_list_hook(move |st| {
+        st.units.remove("sisyphus-sync@slow.service");
+        let rec = make_record(
+            &inv_clone,
+            "sisyphus-sync@slow.service",
+            "slow",
+            "slow",
+            "success",
+            "exited",
+            0,
+            Outcome::Success,
+        );
+        write_record(&runs_clone, &rec).unwrap();
+    });
+
+    mgr.reconcile_once().await.unwrap();
+    assert_eq!(mgr.metrics().success_sync_count("slow"), 1);
+    assert!(mgr.summary().worker_status["slow"].idle);
+    assert_eq!(
+        fake.started_units().len(),
+        1,
+        "must not double-launch on same tick"
+    );
+}
+
+#[tokio::test]
+async fn failed_start_unit_releases_slot_and_deduplicates_exec_start_pre_record() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path, runs) = systemd_config(
+        tmp.path(),
+        r#"
+[[repos]]
+name = "alpha"
+[repos.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = 3600
+retry = 2
+retry_interval = 60
+
+[[repos]]
+name = "beta"
+[repos.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = 3600
+retry = 2
+retry_interval = 60
+"#,
+    );
+
+    let fake = Arc::new(FakeSystemdClient::new());
+
+    // 1. Alpha hits a transport/unit-not-found error (no unit created, no record).
+    fake.push_start_hook(|unit, _| {
+        assert_eq!(unit, "sisyphus-sync@alpha.service");
+        Err(SystemdError::Dbus("unit file not found".to_owned()))
+    });
+
+    // 2. Beta fails in ExecStartPre: systemd marks unit failed + ExecStopPost writes RunRecord
+    //    AND StartUnit returns JobFailed! Must count EXACTLY ONCE (no double-counting).
+    let runs_for_hook = runs.clone();
+    fake.push_start_hook(move |unit, st| {
+        assert_eq!(unit, "sisyphus-sync@beta.service");
+        let inv = st.alloc_invocation_id();
+        let now = Utc::now();
+        st.units.insert(
+            unit.to_owned(),
+            UnitState {
+                name: unit.to_owned(),
+                load_state: "loaded".to_owned(),
+                active_state: "failed".to_owned(),
+                sub_state: "failed".to_owned(),
+                result: "exit-code".to_owned(),
+                exec_main_code: "exited".to_owned(),
+                exec_main_status: 125,
+                invocation_id: inv.clone(),
+                start_time: Some(now),
+                exit_time: Some(now),
+                ..Default::default()
+            },
+        );
+        let rec = make_record(
+            &inv,
+            unit,
+            "beta",
+            "beta",
+            "exit-code",
+            "exited",
+            125,
+            Outcome::Fail,
+        );
+        write_record(&runs_for_hook, &rec).unwrap();
+        Err(SystemdError::JobFailed {
+            unit: unit.to_owned(),
+            result: "failed".to_owned(),
+        })
+    });
+
+    let mgr =
+        Manager::new_systemd(cfg, Some(cfg_path), CliOverrides::default(), fake.clone()).unwrap();
+    mgr.reconcile_once().await.unwrap();
+
+    // Neither worker leaked an active slot; both entered retry backoff cleanly.
+    assert_eq!(mgr.detail().active_workers, 0);
+    assert_eq!(mgr.detail().retrying_workers, 2);
+    assert_eq!(mgr.metrics().attempts_count("alpha", Outcome::Fail), 1);
+    assert_eq!(mgr.metrics().attempts_count("beta", Outcome::Fail), 1);
+    assert_eq!(mgr.get_worker("beta").unwrap().last_exit_code, Some(125));
+    assert!(load_pending(&runs).unwrap().is_empty());
+
+    // A second reconcile must NOT re-count beta's failed unit state!
+    mgr.reconcile_once().await.unwrap();
+    assert_eq!(mgr.metrics().attempts_count("beta", Outcome::Fail), 1);
+    assert_eq!(mgr.metrics().fail_sync_count("beta"), 0);
+}
+
+#[tokio::test]
+async fn missing_record_recovery_terminal_fallback_and_unloaded_grace() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path, _runs) = systemd_config(
+        tmp.path(),
+        r#"
+[[repos]]
+name = "loaded-fail"
+[repos.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = 3600
+retry = 1
+
+[[repos]]
+name = "unloaded-lost"
+[repos.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = 3600
+retry = 1
+"#,
+    );
+
+    let fake = Arc::new(FakeSystemdClient::new());
+    let mgr =
+        Manager::new_systemd(cfg, Some(cfg_path), CliOverrides::default(), fake.clone()).unwrap();
+    mgr.reconcile_once().await.unwrap();
+    assert_eq!(mgr.detail().active_workers, 2);
+
+    // (a) `loaded-fail` exits 42 and stays loaded, with NO runlog written.
+    fake.finish_unit(
+        "sisyphus-sync@loaded-fail.service",
+        "exit-code",
+        "exited",
+        42,
+        true,
+    );
+    // (b) `unloaded-lost` exits and unloads completely, with NO runlog written.
+    fake.finish_unit(
+        "sisyphus-sync@unloaded-lost.service",
+        "success",
+        "exited",
+        0,
+        false,
+    );
+
+    // First reconcile: `loaded-fail` recovers immediately from D-Bus; `unloaded-lost` starts grace timer.
+    mgr.reconcile_once().await.unwrap();
+    assert_eq!(mgr.metrics().record_missing_count("loaded-fail"), 1);
+    assert_eq!(mgr.metrics().fail_sync_count("loaded-fail"), 1);
+    assert_eq!(
+        mgr.get_worker("loaded-fail").unwrap().last_exit_code,
+        Some(42)
+    );
+    assert_eq!(
+        mgr.detail().active_workers,
+        1,
+        "unloaded-lost must wait for grace"
+    );
+    assert_eq!(mgr.metrics().record_missing_count("unloaded-lost"), 0);
+
+    // Wait past `record_missing_grace = 1`s -> `unloaded-lost` recovers with Unknown outcome.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    mgr.reconcile_once().await.unwrap();
+    assert_eq!(mgr.detail().active_workers, 0);
+    assert_eq!(mgr.metrics().record_missing_count("unloaded-lost"), 1);
+    assert_eq!(mgr.metrics().fail_sync_count("unloaded-lost"), 1);
+    assert_eq!(
+        mgr.get_worker("unloaded-lost").unwrap().last_outcome,
+        Some(Outcome::Unknown)
+    );
+}
+
+#[tokio::test]
+async fn fail_then_succeed_retry_keeps_legacy_fail_sync_zero() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path, runs) = systemd_config(
+        tmp.path(),
+        r#"
+[[repos]]
+name = "flaky"
+[repos.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = 3600
+retry = 3
+retry_interval = 1
+"#,
+    );
+
+    let fake = Arc::new(FakeSystemdClient::new());
+    let mgr =
+        Manager::new_systemd(cfg, Some(cfg_path), CliOverrides::default(), fake.clone()).unwrap();
+
+    // Attempt 1 launches and fails.
+    mgr.reconcile_once().await.unwrap();
+    let inv1 = fake
+        .unit_invocation_id("sisyphus-sync@flaky.service")
+        .unwrap();
+    fake.finish_unit(
+        "sisyphus-sync@flaky.service",
+        "exit-code",
+        "exited",
+        1,
+        false,
+    );
+    write_record(
+        &runs,
+        &make_record(
+            &inv1,
+            "sisyphus-sync@flaky.service",
+            "flaky",
+            "flaky",
+            "exit-code",
+            "exited",
+            1,
+            Outcome::Fail,
+        ),
+    )
+    .unwrap();
+
+    mgr.reconcile_once().await.unwrap();
+    assert_eq!(
+        mgr.detail().active_workers,
+        0,
+        "slot released during retry backoff"
+    );
+    assert_eq!(mgr.detail().retrying_workers, 1);
+    assert_eq!(mgr.metrics().attempts_count("flaky", Outcome::Fail), 1);
+    assert_eq!(mgr.metrics().fail_sync_count("flaky"), 0);
+    assert_eq!(mgr.metrics().success_sync_count("flaky"), 0);
+
+    // Wait for 1s retry backoff -> attempt 2 launches and succeeds.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    mgr.reconcile_once().await.unwrap();
+    let inv2 = fake
+        .unit_invocation_id("sisyphus-sync@flaky.service")
+        .unwrap();
+    assert_ne!(inv1, inv2);
+
+    fake.finish_unit("sisyphus-sync@flaky.service", "success", "exited", 0, false);
+    write_record(
+        &runs,
+        &make_record(
+            &inv2,
+            "sisyphus-sync@flaky.service",
+            "flaky",
+            "flaky",
+            "success",
+            "exited",
+            0,
+            Outcome::Success,
+        ),
+    )
+    .unwrap();
+
+    mgr.reconcile_once().await.unwrap();
+    assert_eq!(mgr.metrics().attempts_count("flaky", Outcome::Fail), 1);
+    assert_eq!(mgr.metrics().attempts_count("flaky", Outcome::Success), 1);
+    assert_eq!(mgr.metrics().success_sync_count("flaky"), 1);
+    assert_eq!(
+        mgr.metrics().fail_sync_count("flaky"),
+        0,
+        "fail_sync must stay 0 when retry succeeds"
+    );
+    assert_eq!(mgr.metrics().sync_runs_count("flaky", Outcome::Fail), 0);
+    assert_eq!(mgr.metrics().sync_runs_count("flaky", Outcome::Success), 1);
+}
+
+#[tokio::test]
+async fn manual_external_start_no_retry_and_manual_stop_canceled() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path, runs) = systemd_config(
+        tmp.path(),
+        r#"
+[[repos]]
+name = "manual-fail"
+[repos.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = 3600
+retry = 3
+retry_interval = 1
+
+[[repos]]
+name = "manual-stop"
+[repos.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = 3600
+retry = 3
+retry_interval = 1
+"#,
+    );
+
+    // Seed fresh checkpoint so scheduler doesn't auto-launch them.
+    let recent = Utc::now();
+    fs::write(
+        tmp.path().join("checkpoint.json"),
+        serde_json::json!({
+            "worker_info": {
+                "manual-fail": { "last_invoke_time": recent, "last_finished": recent, "result": true },
+                "manual-stop": { "last_invoke_time": recent, "last_finished": recent, "result": true }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let fake = Arc::new(FakeSystemdClient::new());
+    let mgr =
+        Manager::new_systemd(cfg, Some(cfg_path), CliOverrides::default(), fake.clone()).unwrap();
+
+    // Operator runs `systemctl start sisyphus-sync@manual-fail.service` externally.
+    let ext_inv = fake.insert_running_unit("sisyphus-sync@manual-fail.service", None);
+    mgr.reconcile_once().await.unwrap();
+    assert!(!mgr.summary().worker_status["manual-fail"].idle);
+
+    // External manual run fails -> must NOT auto-retry.
+    fake.finish_unit(
+        "sisyphus-sync@manual-fail.service",
+        "exit-code",
+        "exited",
+        2,
+        false,
+    );
+    write_record(
+        &runs,
+        &make_record(
+            &ext_inv,
+            "sisyphus-sync@manual-fail.service",
+            "manual-fail",
+            "manual-fail",
+            "exit-code",
+            "exited",
+            2,
+            Outcome::Fail,
+        ),
+    )
+    .unwrap();
+    mgr.reconcile_once().await.unwrap();
+    assert_eq!(mgr.detail().retrying_workers, 0);
+    assert_eq!(mgr.metrics().fail_sync_count("manual-fail"), 1);
+
+    // Trigger manual-stop and stop via manager.stop_worker -> canceled, fail_sync == 0, no retry.
+    mgr.trigger_worker("manual-stop", false).await.unwrap();
+    let stop_inv = fake
+        .unit_invocation_id("sisyphus-sync@manual-stop.service")
+        .unwrap();
+    write_record(
+        &runs,
+        &make_record(
+            &stop_inv,
+            "sisyphus-sync@manual-stop.service",
+            "manual-stop",
+            "manual-stop",
+            "success",
+            "killed",
+            15,
+            Outcome::Canceled,
+        ),
+    )
+    .unwrap();
+    mgr.stop_worker("manual-stop").await.unwrap();
+    assert_eq!(
+        mgr.metrics()
+            .sync_runs_count("manual-stop", Outcome::Canceled),
+        1
+    );
+    assert_eq!(mgr.metrics().fail_sync_count("manual-stop"), 0);
+    assert_eq!(
+        mgr.get_worker("manual-stop").unwrap().consecutive_failures,
+        0
+    );
+    assert_eq!(mgr.detail().retrying_workers, 0);
+}
+
+#[tokio::test]
+async fn reload_from_file_preserves_cli_overrides_and_drains_removed_active_repo() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let host_ckpt = tmp.path().join("host-checkpoint.json");
+    let host_runs = tmp.path().join("host-runs");
+
+    // On-disk config has Docker Compose defaults (`local`, `/data/checkpoint.json`),
+    // overridden at startup by CliOverrides (mirroring native host sisyphus.service).
+    let initial_toml = r#"
+interval = 10
+concurrent_limit = 2
+checkpoint = "/data/checkpoint.json"
+exporter_address = ":8081"
+
+[[repos]]
+name = "alpha"
+[repos.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = 3600
+
+[[repos]]
+name = "beta"
+[repos.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = 3600
+"#;
+    fs::write(&cfg_path, initial_toml).unwrap();
+
+    let overrides = CliOverrides {
+        checkpoint: Some(host_ckpt.clone()),
+        backend: Some(Backend::Systemd),
+        systemd_template: Some("sisyphus-sync@.service".to_owned()),
+        systemd_slice: Some("sisyphus-sync.slice".to_owned()),
+        runs_dir: Some(host_runs.clone()),
+        exporter_addresses: Some(vec!["127.0.0.1:8081".to_owned()]),
+        ..Default::default()
+    };
+
+    let cfg = Config::load_file(&cfg_path, &overrides).unwrap();
+    let fake = Arc::new(FakeSystemdClient::new());
+    let mgr = Manager::new_systemd(cfg, Some(cfg_path.clone()), overrides, fake.clone()).unwrap();
+
+    // Launch alpha & beta.
+    mgr.reconcile_once().await.unwrap();
+    let alpha_inv = fake
+        .unit_invocation_id("sisyphus-sync@alpha.service")
+        .unwrap();
+    assert!(host_ckpt.exists());
+
+    // Update on-disk config: remove alpha, add gamma, bump concurrent_limit=4, change exporter_address.
+    let updated_toml = r#"
+interval = 15
+concurrent_limit = 4
+checkpoint = "/data/checkpoint.json"
+exporter_address = ":9999"
+
+[[repos]]
+name = "beta"
+[repos.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = 3600
+
+[[repos]]
+name = "gamma"
+[repos.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = 3600
+"#;
+    fs::write(&cfg_path, updated_toml).unwrap();
+
+    let reload = mgr.reload_from_file().await.unwrap();
+    assert_eq!(reload.added, 1);
+    assert_eq!(reload.updated, 1);
+    assert_eq!(reload.draining, 1, "active removed worker alpha must drain");
+    assert_eq!(mgr.detail().concurrent_limit, 4);
+    assert!(
+        fake.stopped_units().is_empty(),
+        "reload must not interrupt active alpha"
+    );
+    assert!(
+        mgr.metrics()
+            .encode_text()
+            .unwrap()
+            .contains("sisyphus_runlog_record_missing_total{worker=\"gamma\"} 0")
+    );
+
+    // Finish draining alpha -> pruned cleanly and host_ckpt still updated (not /data/checkpoint.json).
+    fake.finish_unit("sisyphus-sync@alpha.service", "success", "exited", 0, false);
+    write_record(
+        &host_runs,
+        &make_record(
+            &alpha_inv,
+            "sisyphus-sync@alpha.service",
+            "alpha",
+            "alpha",
+            "success",
+            "exited",
+            0,
+            Outcome::Success,
+        ),
+    )
+    .unwrap();
+    mgr.reconcile_once().await.unwrap();
+    assert!(load_pending(&host_runs).unwrap().is_empty());
+    assert_eq!(mgr.metrics().success_sync_count("alpha"), 1);
+}
+
+#[tokio::test]
+async fn listener_isolation_summary_visibility_and_unix_ctl() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path, _runs) = systemd_config(
+        tmp.path(),
+        r#"
+[[repos]]
+name = "visible-shell"
+[repos.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = 3600
+
+[[repos]]
+name = "hidden-shell"
+hidden = true
+[repos.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = 3600
+
+[[repos]]
+name = "disabled-shell"
+disabled = true
+[repos.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = 3600
+
+[[repos]]
+name = "external-visible"
+[repos.sync]
+type = "external"
+
+[[repos]]
+name = "external-hidden"
+hidden = true
+[repos.sync]
+type = "external"
+
+[[repos]]
+name = "external-disabled"
+disabled = true
+[repos.sync]
+type = "external"
+"#,
+    );
+
+    let fake = Arc::new(FakeSystemdClient::new());
+    let mgr = Manager::new_systemd(cfg, Some(cfg_path), CliOverrides::default(), fake).unwrap();
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let state = ApiState {
+        manager: mgr.clone(),
+        shutdown_tx: shutdown_tx.clone(),
+    };
+
+    // 1. Verify public_router allows ONLY GET /sisyphus/v1/manager/summary (and legacy
+    //    GET /lug/v1/manager/summary) and rejects all admin endpoints under both prefixes.
+    let pub_app = public_router(state.clone());
+    for summary_path in ["/sisyphus/v1/manager/summary", "/lug/v1/manager/summary"] {
+        let resp = pub_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(summary_path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "path {summary_path}");
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let summary: ManagerStatusSummary = serde_json::from_slice(&body).unwrap();
+        assert!(summary.running);
+        assert!(summary.worker_status.contains_key("visible-shell"));
+        assert!(summary.worker_status.contains_key("external-visible"));
+        assert!(summary.worker_status["external-visible"].idle);
+        assert!(summary.worker_status["external-visible"].result);
+        assert!(!summary.worker_status.contains_key("hidden-shell"));
+        assert!(!summary.worker_status.contains_key("disabled-shell"));
+        assert!(!summary.worker_status.contains_key("external-hidden"));
+        assert!(!summary.worker_status.contains_key("external-disabled"));
+    }
+
+    for (method, path) in [
+        (Method::GET, "/sisyphus/v1/admin/manager/detail"),
+        (Method::POST, "/sisyphus/v1/admin/manager/stop"),
+        (
+            Method::POST,
+            "/sisyphus/v1/admin/worker/start?name=visible-shell",
+        ),
+        (Method::DELETE, "/sisyphus/v1/admin/manager"),
+        (Method::GET, "/lug/v1/admin/manager/detail"),
+        (Method::POST, "/lug/v1/admin/manager/stop"),
+        (
+            Method::POST,
+            "/lug/v1/admin/worker/start?name=visible-shell",
+        ),
+        (Method::DELETE, "/lug/v1/admin/manager"),
+    ] {
+        let resp = pub_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for {path}"
+        );
+    }
+    assert!(
+        mgr.summary().running,
+        "403 rejections must not mutate manager"
+    );
+
+    // 2. Verify exporter_router returns Prometheus text format.
+    let exp_resp = exporter_router(mgr.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exp_resp.status(), StatusCode::OK);
+
+    // 3. Bind real 0600 Unix socket and exercise `sisyphus ctl` binary end-to-end.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let sock_path = tmp.path().join("sisyphus.sock");
+        let listener = listen_unix(&sock_path).unwrap();
+        let mode = fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let admin_app = admin_router(state);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, admin_app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.wait_for(|v| *v).await;
+                })
+                .await;
+        });
+
+        // `sisyphus ctl status --json`
+        let sock_arg = sock_path.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            Command::new(sisyphus_bin())
+                .args(["ctl", "--socket"])
+                .arg(&sock_arg)
+                .args(["status", "--json"])
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let detail_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(detail_json["running"], true);
+
+        // `sisyphus ctl pause` & `sisyphus ctl resume`
+        let sock_arg = sock_path.clone();
+        let pause_out = tokio::task::spawn_blocking(move || {
+            Command::new(sisyphus_bin())
+                .args(["ctl", "--socket"])
+                .arg(&sock_arg)
+                .arg("pause")
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(pause_out.status.success());
+        assert!(!mgr.summary().running);
+
+        let sock_arg = sock_path.clone();
+        let resume_out = tokio::task::spawn_blocking(move || {
+            Command::new(sisyphus_bin())
+                .args(["ctl", "--socket"])
+                .arg(&sock_arg)
+                .arg("resume")
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(resume_out.status.success());
+        assert!(mgr.summary().running);
+
+        // `sisyphus ctl unit a/_b` (offline)
+        let unit_out = Command::new(sisyphus_bin())
+            .args(["ctl", "unit", "a/_b"])
+            .output()
+            .unwrap();
+        assert!(unit_out.status.success());
+        assert_eq!(
+            String::from_utf8(unit_out.stdout).unwrap().trim(),
+            "sisyphus-sync@a_s__b.service"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = server_task.await;
+    }
+
+    // Sanity check listen_tcp helper as well.
+    let _tcp = listen_tcp("127.0.0.1:0").unwrap();
+}
+
+#[tokio::test]
+async fn legacy_local_backend_executes_script_and_updates_checkpoint_and_metrics() {
+    let tmp = TempDir::new().unwrap();
+    let marker = tmp.path().join("ran.txt");
+    let script = tmp.path().join("sync.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho \"$SISYPHUS_name:$LUG_name\" > \"{}\"\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let ckpt = tmp.path().join("checkpoint.json");
+    let cfg_path = tmp.path().join("config.local.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+interval = 1
+concurrent_limit = 1
+checkpoint = "{ckpt}"
+
+[[repos]]
+name = "local-demo"
+[repos.sync]
+type = "shell_script"
+script = "{script}"
+interval = 3600
+"#,
+            ckpt = ckpt.display(),
+            script = script.display(),
+        ),
+    )
+    .unwrap();
+
+    let cfg = Config::load_file(&cfg_path, &CliOverrides::default()).unwrap();
+    let mgr = Manager::new_local(cfg, Some(cfg_path), CliOverrides::default());
+
+    // Launch local worker.
+    mgr.reconcile_once().await.unwrap();
+
+    // Poll until completion arrives (fast script < 1s).
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        mgr.reconcile_once().await.unwrap();
+        if mgr.metrics().success_sync_count("local-demo") == 1 {
+            break;
+        }
+    }
+
+    assert_eq!(mgr.metrics().success_sync_count("local-demo"), 1);
+    assert_eq!(mgr.metrics().fail_sync_count("local-demo"), 0);
+    assert_eq!(
+        fs::read_to_string(&marker).unwrap().trim(),
+        "local-demo:local-demo"
+    );
+    assert!(ckpt.exists());
+}
+
+#[test]
+fn record_cli_writes_durable_json_with_decoded_worker_and_outcome() {
+    let tmp = TempDir::new().unwrap();
+    let runs_dir = tmp.path().join("runs");
+
+    let out = Command::new(sisyphus_bin())
+        .args(["record", "--no-dbus", "--runs-dir"])
+        .arg(&runs_dir)
+        .args(["--unit", "sisyphus-sync@a_s__b.service", "a_s__b"])
+        .env("INVOCATION_ID", "0123456789abcdef0123456789abcdef")
+        .env("SERVICE_RESULT", "exit-code")
+        .env("EXIT_CODE", "exited")
+        .env("EXIT_STATUS", "42")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let pending = load_pending(&runs_dir).unwrap();
+    assert_eq!(pending.len(), 1);
+    let rec = &pending[0].record;
+    assert_eq!(rec.worker, "a/_b");
+    assert_eq!(rec.instance, "a_s__b");
+    assert_eq!(rec.invocation_id, "0123456789abcdef0123456789abcdef");
+    assert_eq!(rec.exit_status, 42);
+    assert_eq!(rec.outcome, Outcome::Fail);
+}

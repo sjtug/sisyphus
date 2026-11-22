@@ -1,0 +1,79 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+use sisyphus::config::Config;
+
+fn fixtures_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config")
+}
+
+fn compare(path: &str, expected: &Value, actual: &Value, mismatches: &mut Vec<String>) {
+    match (expected, actual) {
+        (Value::Object(exp), Value::Object(act)) => {
+            for (k, ev) in exp {
+                match act.get(k) {
+                    Some(av) => compare(&format!("{path}.{k}"), ev, av, mismatches),
+                    None => mismatches.push(format!("{path}.{k}: missing key (expected {ev})")),
+                }
+            }
+        }
+        (Value::Array(exp), Value::Array(act)) => {
+            if exp.len() != act.len() {
+                mismatches.push(format!("{path}: len {} != {}", exp.len(), act.len()));
+            }
+            for (i, (ev, av)) in exp.iter().zip(act.iter()).enumerate() {
+                compare(&format!("{path}[{i}]"), ev, av, mismatches);
+            }
+        }
+        (Value::Number(e), Value::Number(a))
+            if (e.is_i64() || e.is_u64()) == (a.is_i64() || a.is_u64()) && e == a => {}
+        _ if expected == actual && !expected.is_number() => {}
+        _ => mismatches.push(format!("{path}: expected {expected}, got {actual}")),
+    }
+}
+
+#[test]
+fn valid_overlay_matches_expected() {
+    let dir = fixtures_dir();
+    let raw_toml = fs::read_to_string(dir.join("valid-overlay.toml")).expect("read valid fixture");
+    let raw_expected =
+        fs::read_to_string(dir.join("valid-overlay.expected.json")).expect("read expected JSON");
+
+    let config = Config::from_toml_str(&raw_toml).expect("valid-overlay.toml should parse");
+    let expected: Value = serde_json::from_str(&raw_expected).expect("parse expected JSON");
+    let expected_repos = expected.get("repos").expect("missing top-level `repos`");
+    let actual_repos = serde_json::to_value(&config.repos).expect("serialize config.repos");
+
+    let mut mismatches = Vec::new();
+    compare("$.repos", expected_repos, &actual_repos, &mut mismatches);
+    assert!(
+        mismatches.is_empty(),
+        "valid-overlay.toml mismatches:\n  - {}",
+        mismatches.join("\n  - ")
+    );
+}
+
+#[test]
+fn invalid_fixtures_are_rejected() {
+    let mut paths: Vec<PathBuf> = fs::read_dir(fixtures_dir())
+        .expect("read fixtures dir")
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("invalid") && n.ends_with(".toml"))
+        })
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty(), "no invalid*.toml fixtures found");
+
+    for path in paths {
+        let raw = fs::read_to_string(&path).expect("read invalid fixture");
+        assert!(
+            Config::from_toml_str(&raw).is_err(),
+            "{} should be rejected",
+            path.display()
+        );
+    }
+}

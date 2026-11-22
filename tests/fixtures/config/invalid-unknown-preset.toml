@@ -1,0 +1,8 @@
+[[repos]]
+name = "broken-preset"
+
+[repos.sync]
+presets = ["does_not_exist"]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+interval = 3600

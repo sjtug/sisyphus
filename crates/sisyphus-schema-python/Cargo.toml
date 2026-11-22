@@ -1,0 +1,16 @@
+[package]
+name = "sisyphus-schema-python"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "sisyphus_schema"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+pyo3 = { version = "0.30", features = ["abi3-py311", "extension-module"] }
+serde_json = "1"
+sisyphus_schema_core = { package = "sisyphus-schema", path = "../sisyphus-schema" }

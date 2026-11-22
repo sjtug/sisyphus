@@ -1,0 +1,10 @@
+[[repos]]
+name = "reserved-env"
+
+[repos.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+interval = 3600
+
+[repos.sync.env]
+name = "collides-with-SISYPHUS_name"
