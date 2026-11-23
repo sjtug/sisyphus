@@ -1106,3 +1106,127 @@ fn record_cli_writes_durable_json_with_decoded_worker_and_outcome() {
     assert_eq!(rec.exit_status, 42);
     assert_eq!(rec.outcome, Outcome::Fail);
 }
+
+#[tokio::test]
+async fn summary_exposes_running_state_after_timeout_and_preserves_last_success_metric() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path, runs) = systemd_config(
+        tmp.path(),
+        r#"
+[[repos]]
+name = "s3-heavy"
+[repos.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = 3600
+retry = 2
+retry_interval = 30
+
+[[repos]]
+name = "ubuntu-cdimage"
+[repos.sync]
+type = "external"
+[repos.serve]
+mode = "redir"
+target = "{scheme}://ftp.sjtu.edu.cn/ubuntu-cd"
+"#,
+    );
+
+    let fake = Arc::new(FakeSystemdClient::new());
+    let mgr =
+        Manager::new_systemd(cfg, Some(cfg_path), CliOverrides::default(), fake.clone()).unwrap();
+
+    // 1. Initial successful run sets LastFinished / last_success_timestamp_seconds.
+    mgr.reconcile_once().await.unwrap();
+    let inv1 = fake
+        .unit_invocation_id("sisyphus-sync@s3-heavy.service")
+        .unwrap();
+    fake.finish_unit("sisyphus-sync@s3-heavy.service", "success", "exited", 0, false);
+    let rec1 = make_record(
+        &inv1,
+        "sisyphus-sync@s3-heavy.service",
+        "s3-heavy",
+        "s3-heavy",
+        "success",
+        "exited",
+        0,
+        Outcome::Success,
+    );
+    let ok_finish = rec1.finish_time;
+    write_record(&runs, &rec1).unwrap();
+    mgr.reconcile_once().await.unwrap();
+
+    let st_ok = &mgr.summary().worker_status["s3-heavy"];
+    assert!(st_ok.result);
+    assert!(st_ok.idle);
+    assert_eq!(st_ok.state, "idle");
+    assert_eq!(st_ok.last_outcome, Some(Outcome::Success));
+    assert_eq!(st_ok.last_finished, ok_finish);
+
+    // 2. Manual trigger fails with timeout (exit 124) -> Result=false, LastOutcome=timeout,
+    //    LastFinished remains ok_finish, and Prometheus last_success metric stays non-zero!
+    mgr.trigger_worker("s3-heavy", false).await.unwrap();
+    let inv2 = fake
+        .unit_invocation_id("sisyphus-sync@s3-heavy.service")
+        .unwrap();
+    fake.finish_unit("sisyphus-sync@s3-heavy.service", "exit-code", "exited", 124, false);
+    let rec2 = make_record(
+        &inv2,
+        "sisyphus-sync@s3-heavy.service",
+        "s3-heavy",
+        "s3-heavy",
+        "exit-code",
+        "exited",
+        124,
+        Outcome::Timeout,
+    );
+    let fail_finish = rec2.finish_time;
+    write_record(&runs, &rec2).unwrap();
+    mgr.reconcile_once().await.unwrap();
+
+    let st_fail = &mgr.summary().worker_status["s3-heavy"];
+    assert!(!st_fail.result);
+    assert!(st_fail.idle);
+    assert_eq!(st_fail.state, "idle");
+    assert_eq!(st_fail.last_outcome, Some(Outcome::Timeout));
+    assert_eq!(st_fail.last_finished, ok_finish);
+    assert_eq!(st_fail.last_attempt_finished, Some(fail_finish));
+    assert_eq!(st_fail.consecutive_failures, 1);
+
+    let metrics_text = mgr.metrics().encode_text().unwrap();
+    let expected_metric_prefix = "sisyphus_worker_last_success_timestamp_seconds{worker=\"s3-heavy\"} ";
+    let metric_line = metrics_text
+        .lines()
+        .find(|l| l.starts_with(expected_metric_prefix))
+        .expect("last_success_timestamp metric present");
+    let ts_val: f64 = metric_line
+        .strip_prefix(expected_metric_prefix)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        ts_val > 1_000_000_000.0,
+        "last_success_timestamp_seconds must not reset to 0 on failure (got {ts_val})"
+    );
+
+    // 3. Re-trigger while previously failed -> summary reports State="running", Idle=false,
+    //    Result=false, CurrentStartTime=Some(...), LastOutcome=Some(Timeout).
+    mgr.trigger_worker("s3-heavy", false).await.unwrap();
+    let st_running = &mgr.summary().worker_status["s3-heavy"];
+    assert!(!st_running.result);
+    assert!(!st_running.idle);
+    assert_eq!(st_running.state, "running");
+    assert_eq!(st_running.last_outcome, Some(Outcome::Timeout));
+    assert!(st_running.current_start_time.is_some());
+    assert_eq!(st_running.last_finished, ok_finish);
+    assert_eq!(st_running.last_attempt_finished, Some(fail_finish));
+    assert_eq!(st_running.redirect_target, None);
+
+    // 4. External redirect repo exposes its RedirectTarget so frontends can resolve
+    //    real sync status from mirror-ftp (e.g. ftp.sjtu.edu.cn/ubuntu-cd).
+    let st_ext = &mgr.summary().worker_status["ubuntu-cdimage"];
+    assert_eq!(
+        st_ext.redirect_target.as_deref(),
+        Some("{scheme}://ftp.sjtu.edu.cn/ubuntu-cd")
+    );
+}

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
-use sisyphus_schema::config::{Backend, CliOverrides, Config, ResolvedRepo, SyncType};
+use sisyphus_schema::config::{Backend, CliOverrides, Config, ResolvedRepo, ServeMode, SyncType};
 use thiserror::Error;
 use tokio::sync::{Mutex, mpsc, watch};
 use tracing::{debug, error, info, warn};
@@ -27,6 +27,11 @@ const CLOCK_SKEW_TOLERANCE_SECS: i64 = 2;
 
 /// Backwards-compatible public worker status emitted by `GET /sisyphus/v1/manager/summary`
 /// (and legacy alias `GET /lug/v1/manager/summary`).
+///
+/// Legacy fields (`Result`, `LastFinished`, `Idle`) are always present; additive fields
+/// (`State`, `LastOutcome`, `CurrentStartTime`, `LastAttemptFinished`, `ConsecutiveFailures`,
+/// `NextRetryAt`) let frontends and MirrorZ generators distinguish an active sync/retry from a
+/// terminal failure and surface timeout vs failure outcomes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerStatusSimple {
     #[serde(rename = "Result")]
@@ -35,6 +40,40 @@ pub struct WorkerStatusSimple {
     pub last_finished: DateTime<Utc>,
     #[serde(rename = "Idle")]
     pub idle: bool,
+    #[serde(rename = "State", default)]
+    pub state: String,
+    #[serde(
+        rename = "LastOutcome",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_outcome: Option<Outcome>,
+    #[serde(
+        rename = "CurrentStartTime",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub current_start_time: Option<DateTime<Utc>>,
+    #[serde(
+        rename = "LastAttemptFinished",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_attempt_finished: Option<DateTime<Utc>>,
+    #[serde(rename = "ConsecutiveFailures", default)]
+    pub consecutive_failures: u32,
+    #[serde(
+        rename = "NextRetryAt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub next_retry_at: Option<DateTime<Utc>>,
+    #[serde(
+        rename = "RedirectTarget",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub redirect_target: Option<String>,
 }
 
 /// Backwards-compatible public manager summary emitted by `GET /sisyphus/v1/manager/summary`
@@ -389,7 +428,7 @@ struct ApiReadSnapshot {
     config_reload_timestamp: DateTime<Utc>,
     pending_queue: Vec<String>,
     summary_workers: BTreeMap<String, WorkerStatusSimple>,
-    external_visible: Vec<String>,
+    external_visible: Vec<(String, Option<String>)>,
     details: BTreeMap<String, WorkerDetail>,
 }
 
@@ -566,13 +605,20 @@ impl Manager {
             .expect("api snapshot rwlock poisoned");
         let mut worker_status = snap.summary_workers.clone();
         let now = Utc::now();
-        for ext_name in &snap.external_visible {
+        for (ext_name, redirect_target) in &snap.external_visible {
             worker_status.insert(
                 ext_name.clone(),
                 WorkerStatusSimple {
                     result: true,
                     last_finished: now,
                     idle: true,
+                    state: "idle".to_owned(),
+                    last_outcome: Some(Outcome::Success),
+                    current_start_time: None,
+                    last_attempt_finished: Some(now),
+                    consecutive_failures: 0,
+                    next_retry_at: None,
+                    redirect_target: redirect_target.clone(),
                 },
             );
         }
@@ -1947,6 +1993,8 @@ impl Manager {
                 retrying_workers += 1;
             }
 
+            let detail = build_worker_detail(inner, name);
+
             if !entry.repo.hidden {
                 summary_workers.insert(
                     name.clone(),
@@ -1954,11 +2002,17 @@ impl Manager {
                         result: entry.result,
                         last_finished: entry.last_finished.unwrap_or(entry.last_invoke_time),
                         idle: !is_running,
+                        state: detail.state.clone(),
+                        last_outcome: detail.last_outcome,
+                        current_start_time: detail.current_start_time,
+                        last_attempt_finished: detail.last_attempt_finished,
+                        consecutive_failures: detail.consecutive_failures,
+                        next_retry_at: detail.next_retry_at,
+                        redirect_target: None,
                     },
                 );
             }
 
-            let detail = build_worker_detail(inner, name);
             details.insert(name.clone(), detail);
 
             worker_metrics.push(WorkerMetricsSnapshot {
@@ -1970,7 +2024,9 @@ impl Manager {
                 last_exit_code: entry.last_exit_code,
                 last_start_time: entry.last_start_time,
                 last_finish_time: entry.last_attempt_finished,
-                last_success_time: entry.last_finished.filter(|_| entry.result),
+                // `entry.last_finished` is updated only on Outcome::Success, so keep
+                // reporting it even after a subsequent failure for accurate staleness metrics.
+                last_success_time: entry.last_finished,
                 last_duration_secs: entry.last_duration_ns as f64 / 1e9,
                 current_start_time: if is_running {
                     entry
@@ -2002,11 +2058,19 @@ impl Manager {
             .filter(|e| e.outstanding.is_some())
             .count();
 
-        let external_visible: Vec<String> = inner
+        let external_visible: Vec<(String, Option<String>)> = inner
             .external_repos
             .iter()
             .filter(|r| !r.hidden)
-            .map(|r| r.name.clone())
+            .map(|r| {
+                let redirect_target =
+                    if matches!(r.serve.mode, ServeMode::Redir | ServeMode::RedirForce) {
+                        r.serve.target.clone()
+                    } else {
+                        None
+                    };
+                (r.name.clone(), redirect_target)
+            })
             .collect();
 
         let backend_kind = match inner.backend {

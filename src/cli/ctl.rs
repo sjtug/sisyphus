@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
@@ -9,7 +10,7 @@ use hyper_util::rt::TokioIo;
 use sisyphus_schema::config::{CliOverrides, Config, DEFAULT_SYSTEMD_UNIT_TEMPLATE};
 
 use crate::manager::{ManagerDetail, ReloadSummary, WorkerDetail};
-use crate::systemd::unit_name;
+use crate::systemd::{Outcome, unit_name};
 
 const DEFAULT_UNIX_SOCKET: &str = "/run/sisyphus/sisyphus.sock";
 const DEFAULT_UNIT_CONFIG: &str = "/etc/sisyphus/config.toml";
@@ -185,7 +186,42 @@ fn ensure_success(status: StatusCode, body: String) -> Result<String, String> {
     }
 }
 
+fn format_last_outcome(w: &WorkerDetail) -> &'static str {
+    match w.last_outcome {
+        Some(Outcome::Success) => "ok",
+        Some(Outcome::Timeout) => "timeout",
+        Some(Outcome::Fail) => "fail",
+        Some(Outcome::Canceled) => "canceled",
+        Some(Outcome::Unknown) => "unknown",
+        None => {
+            if w.result {
+                "ok"
+            } else {
+                "fail"
+            }
+        }
+    }
+}
+
+fn format_elapsed(start: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
+    let Some(start) = start else {
+        return "-".to_owned();
+    };
+    let secs = (now - start).num_seconds().max(0);
+    let hours = secs / 3600;
+    let mins = (secs % 3600) / 60;
+    let rem = secs % 60;
+    if hours > 0 {
+        format!("{hours}h{mins:02}m")
+    } else if mins > 0 {
+        format!("{mins}m{rem:02}s")
+    } else {
+        format!("{rem}s")
+    }
+}
+
 fn print_worker_table(detail: &ManagerDetail) {
+    let now = Utc::now();
     println!(
         "Manager: running={} backend={:?} active={}/{} queued={} retrying={} total={}",
         detail.running,
@@ -197,22 +233,28 @@ fn print_worker_table(detail: &ManagerDetail) {
         detail.total_workers
     );
     println!(
-        "{:<36} {:<10} {:<8} {:<6} {:<6} UNIT",
-        "WORKER", "STATE", "RESULT", "FAILS", "EXIT"
+        "{:<36} {:<10} {:<9} {:<6} {:<6} {:<9} UNIT",
+        "WORKER", "STATE", "LAST", "FAILS", "EXIT", "ELAPSED"
     );
     for w in detail.workers.values() {
         let exit_str = w
             .last_exit_code
             .map(|c| c.to_string())
             .unwrap_or_else(|| "-".to_owned());
+        let elapsed_str = if w.running || w.stopping {
+            format_elapsed(w.current_start_time, now)
+        } else {
+            "-".to_owned()
+        };
         let unit = w.unit_name.as_deref().unwrap_or("-");
         println!(
-            "{:<36} {:<10} {:<8} {:<6} {:<6} {}",
+            "{:<36} {:<10} {:<9} {:<6} {:<6} {:<9} {}",
             w.name,
             w.state,
-            if w.result { "ok" } else { "fail" },
+            format_last_outcome(w),
             w.consecutive_failures,
             exit_str,
+            elapsed_str,
             unit
         );
     }
@@ -225,8 +267,8 @@ fn print_single_worker(w: &WorkerDetail) {
         println!("Unit: {u}");
     }
     println!(
-        "Result: {} (last_outcome={:?}, last_exit_code={:?}, consecutive_failures={})",
-        if w.result { "ok" } else { "fail" },
+        "LastResult: {} (last_outcome={:?}, last_exit_code={:?}, consecutive_failures={})",
+        format_last_outcome(w),
         w.last_outcome,
         w.last_exit_code,
         w.consecutive_failures
@@ -234,8 +276,17 @@ fn print_single_worker(w: &WorkerDetail) {
     if let Some(inv) = &w.invocation_id {
         println!("InvocationID: {inv}");
     }
+    if let Some(started) = w.current_start_time {
+        println!(
+            "CurrentStartTime: {started} (elapsed={})",
+            format_elapsed(Some(started), Utc::now())
+        );
+    }
     if let Some(fin) = w.last_finished {
-        println!("LastFinished: {fin}");
+        println!("LastSuccess: {fin}");
+    }
+    if let Some(att_fin) = w.last_attempt_finished {
+        println!("LastAttemptFinished: {att_fin}");
     }
     if let Some(next) = w.next_retry_at {
         println!(
