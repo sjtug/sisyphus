@@ -19,13 +19,13 @@
 
 - **`sisyphus serve` / `sisyphus -c <config.toml>`**: Scheduling daemon, split public/admin HTTP API, checkpointing, and Prometheus exporter.
   - Supports `executor.backend = "systemd"` (launching independent template units such as `sisyphus-sync@<instance>.service` over D-Bus so sync jobs survive daemon restarts and deployments) and `executor.backend = "local"` (legacy standalone/Compose mode).
-  - Public TCP listeners (`public_only_tcp`, enabled automatically when `unix_socket` or `admin_address` is configured) mount **only** `GET /sisyphus/v1/manager/summary` (plus the legacy read-only alias `GET /lug/v1/manager/summary`); all `/sisyphus/v1/admin/*` endpoints live on the `0600` Unix admin socket (`/run/sisyphus/sisyphus.sock`).
+  - Public TCP listeners (`[api.public].listen`) mount **only** `GET /sisyphus/v1/manager/summary` (plus the legacy read-only alias `GET /lug/v1/manager/summary`); all `/sisyphus/v1/admin/*` endpoints live on `[api.admin]` (typically the `0600` Unix socket `/run/sisyphus/sisyphus.sock`).
 - **`sisyphus exec -c <config.toml> (--instance <encoded> | <repo>)`**: Thin in-place launcher (`execve`) exporting strictly bounded `SISYPHUS_*` (and backwards-compatible `LUG_*`) env vars from `sync` + `sync.env` (never leaking `serve.*` or `mirrorz.*`) and optional `RLIMIT_AS`.
 - **`sisyphus record --runs-dir <dir> --unit %n %i`**: Host-side `ExecStopPost=` hook writing durable completion records (`fsync` file + `rename` + `fsync` directory) so completions are observed even when the scheduler restarts.
 - **`sisyphus ctl`**: Operator CLI talking to `/run/sisyphus/sisyphus.sock` (`status`, `start`, `stop`, `restart`, `reload`, `pause`, `resume`, `unit`).
-- **`crates/sisyphus-schema` & `crates/sisyphus-schema-python`**: Canonical TOML schema loader (`[defaults.*]` → `[presets.*]` → `repos[i].*`) shared between Rust `sisyphus` and Python generators via PyO3 (`import sisyphus_schema`).
+- **`crates/sisyphus-schema` & `crates/sisyphus-schema-python`**: Canonical TOML schema loader (`[defaults.*]` → `[presets.*]` → `[repos.<name>.*]`) with `systemd.time(7)` durations (and `OnCalendar` expressions for `sync.interval`), shared between Rust `sisyphus` and Python generators via PyO3 (`import sisyphus_schema`).
 
-See [`config.example.toml`](config.example.toml) for a sample configuration.
+See [`crates/sisyphus-schema/config.example.toml`](crates/sisyphus-schema/config.example.toml) for a sample configuration.
 
 ## Backwards Compatibility with Legacy `lug`
 

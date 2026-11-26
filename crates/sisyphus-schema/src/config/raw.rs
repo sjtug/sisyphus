@@ -1,24 +1,75 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
 
-use serde::Deserialize;
+use indexmap::IndexMap;
+use serde::de::{self, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 
 use super::{
-    Backend, LogLevel, MirrorzConfig, ScalarValue, ServeMode, ShowHidden, SyncType, UnifiedMode,
+    Backend, LogLevel, MirrorzConfig, ScalarValue, ServeMode, ShowHidden, SyncInterval, SyncType,
+    TimeSpan, UnifiedMode,
 };
+
+/// Deserializes a `listen` address field accepting either a single string
+/// (`listen = ":8081"`) or a list of strings (`listen = ["127.0.0.1:8081", ":8081"]`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ListenAddrs(pub Vec<String>);
+
+impl<'de> Deserialize<'de> for ListenAddrs {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ListenAddrsVisitor;
+
+        impl<'de> Visitor<'de> for ListenAddrsVisitor {
+            type Value = ListenAddrs;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a listen address string or a list of listen address strings")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(ListenAddrs(vec![v.to_owned()]))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(ListenAddrs(vec![v]))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut addrs = Vec::new();
+                while let Some(item) = seq.next_element::<String>()? {
+                    addrs.push(item);
+                }
+                Ok(ListenAddrs(addrs))
+            }
+        }
+
+        deserializer.deserialize_any(ListenAddrsVisitor)
+    }
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawConfig {
-    pub interval: Option<u64>,
     pub log_level: Option<LogLevel>,
-    pub concurrent_limit: Option<usize>,
-    pub checkpoint: Option<PathBuf>,
-    pub exporter_address: Option<String>,
     #[serde(default)]
-    pub exporter_addresses: Vec<String>,
+    pub scheduler: RawSchedulerConfig,
     #[serde(default)]
-    pub json_api: RawJsonApiConfig,
+    pub metrics: RawMetricsConfig,
+    #[serde(default)]
+    pub api: RawApiConfig,
     #[serde(default)]
     pub executor: RawExecutorConfig,
     #[serde(default)]
@@ -26,18 +77,43 @@ pub(crate) struct RawConfig {
     #[serde(default)]
     pub presets: RawPresetsConfig,
     #[serde(default)]
-    pub repos: Vec<RawRepoConfig>,
+    pub repos: IndexMap<String, RawRepoConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct RawJsonApiConfig {
-    pub address: Option<String>,
+pub(crate) struct RawSchedulerConfig {
+    pub poll_interval: Option<TimeSpan>,
+    pub concurrent_limit: Option<usize>,
+    pub checkpoint: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawMetricsConfig {
+    pub listen: Option<ListenAddrs>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawApiConfig {
     #[serde(default)]
-    pub addresses: Vec<String>,
+    pub public: RawPublicApiConfig,
+    #[serde(default)]
+    pub admin: RawAdminApiConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawPublicApiConfig {
+    pub listen: Option<ListenAddrs>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawAdminApiConfig {
+    pub listen: Option<ListenAddrs>,
     pub unix_socket: Option<PathBuf>,
-    pub admin_address: Option<String>,
-    pub public_only_tcp: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -55,8 +131,7 @@ pub(crate) struct RawSystemdExecutorConfig {
     pub slice: Option<String>,
     pub runs_dir: Option<PathBuf>,
     pub stop_on_exit: Option<bool>,
-    pub metrics_poll_interval: Option<u64>,
-    pub record_missing_grace: Option<u64>,
+    pub record_missing_grace: Option<TimeSpan>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -83,9 +158,9 @@ pub(crate) struct SyncPreset {
     #[serde(rename = "type")]
     pub sync_type: Option<SyncType>,
     pub script: Option<String>,
-    pub interval: Option<u64>,
+    pub interval: Option<SyncInterval>,
     pub retry: Option<u32>,
-    pub retry_interval: Option<u64>,
+    pub retry_interval: Option<TimeSpan>,
     pub rlimit_mem: Option<String>,
     pub source: Option<String>,
     pub path: Option<String>,
@@ -101,9 +176,9 @@ pub(crate) struct RawSyncConfig {
     #[serde(rename = "type")]
     pub sync_type: Option<SyncType>,
     pub script: Option<String>,
-    pub interval: Option<u64>,
+    pub interval: Option<SyncInterval>,
     pub retry: Option<u32>,
-    pub retry_interval: Option<u64>,
+    pub retry_interval: Option<TimeSpan>,
     pub rlimit_mem: Option<String>,
     pub source: Option<String>,
     pub path: Option<String>,
@@ -147,10 +222,9 @@ pub(crate) struct RawServeConfig {
     pub extra_directives: Option<Vec<String>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawRepoConfig {
-    pub name: String,
     #[serde(default)]
     pub disabled: bool,
     #[serde(default)]
@@ -171,8 +245,8 @@ impl SyncPreset {
         if let Some(v) = &other.script {
             self.script = Some(v.clone());
         }
-        if let Some(v) = other.interval {
-            self.interval = Some(v);
+        if let Some(v) = &other.interval {
+            self.interval = Some(v.clone());
         }
         if let Some(v) = other.retry {
             self.retry = Some(v);
@@ -201,8 +275,8 @@ impl SyncPreset {
         if let Some(v) = &other.script {
             self.script = Some(v.clone());
         }
-        if let Some(v) = other.interval {
-            self.interval = Some(v);
+        if let Some(v) = &other.interval {
+            self.interval = Some(v.clone());
         }
         if let Some(v) = other.retry {
             self.retry = Some(v);

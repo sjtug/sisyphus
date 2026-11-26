@@ -56,10 +56,10 @@ _sisyphus() {
                         '--systemd-template[Override systemd service template]:template:' \
                         '--systemd-slice[Override systemd slice name]:slice:' \
                         '--runs-dir[Override durable runlog directory]:dir:_directories' \
-                        '(-j --jsonapi)'{-j,--jsonapi}'[Override JSON API listen address(es)]:addr:' \
-                        '--unix-socket[Override admin Unix socket path]:path:_files' \
-                        '--admin-address[Optional dedicated TCP admin listen address]:addr:' \
-                        '(-e --exporter)'{-e,--exporter}'[Override Prometheus exporter listen address(es)]:addr:' \
+                        '--public-api-listen[Override public read-only API TCP listen address(es)]:addr:' \
+                        '--admin-unix-socket[Override admin Unix socket path]:path:_files' \
+                        '--admin-api-listen[Override admin TCP API listen address(es)]:addr:' \
+                        '--metrics-listen[Override Prometheus metrics listen address(es)]:addr:' \
                         '--log-level[Override log level]:level:(error warn info debug trace)'
                     ;;
             esac

@@ -58,7 +58,8 @@ fn systemd_config(tmp: &Path, body: &str) -> (Config, std::path::PathBuf, std::p
     let runs = tmp.join("runs");
     let full = format!(
         r#"
-interval = 1
+[scheduler]
+poll_interval = "1s"
 concurrent_limit = 2
 checkpoint = "{ckpt}"
 
@@ -69,7 +70,7 @@ backend = "systemd"
 unit_template = "sisyphus-sync@.service"
 slice = "sisyphus-sync.slice"
 runs_dir = "{runs}"
-record_missing_grace = 1
+record_missing_grace = "1s"
 
 {body}
 "#,
@@ -88,14 +89,12 @@ async fn scheduled_launch_durable_runlog_and_deployment_survival() {
     let (cfg, cfg_path, runs) = systemd_config(
         tmp.path(),
         r#"
-[[repos]]
-name = "a/_b"
-[repos.sync]
+[repos."a/_b".sync]
 type = "shell_script"
 script = "/bin/true"
-interval = 3600
+interval = "1h"
 retry = 2
-retry_interval = 1
+retry_interval = "1s"
 "#,
     );
 
@@ -177,12 +176,10 @@ async fn finished_while_down_record_consumed_after_unit_unloaded() {
     let (cfg, cfg_path, runs) = systemd_config(
         tmp.path(),
         r#"
-[[repos]]
-name = "quick-ok"
-[repos.sync]
+[repos.quick-ok.sync]
 type = "shell_script"
 script = "/bin/true"
-interval = 3600
+interval = "1h"
 "#,
     );
 
@@ -237,12 +234,10 @@ async fn interleaving_race_and_stale_mismatched_record_do_not_clear_outstanding(
     let (cfg, cfg_path, runs) = systemd_config(
         tmp.path(),
         r#"
-[[repos]]
-name = "slow"
-[repos.sync]
+[repos.slow.sync]
 type = "shell_script"
 script = "/bin/true"
-interval = 1
+interval = "1s"
 "#,
     );
 
@@ -311,23 +306,19 @@ async fn failed_start_unit_releases_slot_and_deduplicates_exec_start_pre_record(
     let (cfg, cfg_path, runs) = systemd_config(
         tmp.path(),
         r#"
-[[repos]]
-name = "alpha"
-[repos.sync]
+[repos.alpha.sync]
 type = "shell_script"
 script = "/bin/true"
-interval = 3600
+interval = "1h"
 retry = 2
-retry_interval = 60
+retry_interval = "1min"
 
-[[repos]]
-name = "beta"
-[repos.sync]
+[repos.beta.sync]
 type = "shell_script"
 script = "/bin/true"
-interval = 3600
+interval = "1h"
 retry = 2
-retry_interval = 60
+retry_interval = "1min"
 "#,
     );
 
@@ -403,20 +394,16 @@ async fn missing_record_recovery_terminal_fallback_and_unloaded_grace() {
     let (cfg, cfg_path, _runs) = systemd_config(
         tmp.path(),
         r#"
-[[repos]]
-name = "loaded-fail"
-[repos.sync]
+[repos.loaded-fail.sync]
 type = "shell_script"
 script = "/bin/true"
-interval = 3600
+interval = "1h"
 retry = 1
 
-[[repos]]
-name = "unloaded-lost"
-[repos.sync]
+[repos.unloaded-lost.sync]
 type = "shell_script"
 script = "/bin/true"
-interval = 3600
+interval = "1h"
 retry = 1
 "#,
     );
@@ -477,14 +464,12 @@ async fn fail_then_succeed_retry_keeps_legacy_fail_sync_zero() {
     let (cfg, cfg_path, runs) = systemd_config(
         tmp.path(),
         r#"
-[[repos]]
-name = "flaky"
-[repos.sync]
+[repos.flaky.sync]
 type = "shell_script"
 script = "/bin/true"
-interval = 3600
+interval = "1h"
 retry = 3
-retry_interval = 1
+retry_interval = "1s"
 "#,
     );
 
@@ -573,23 +558,19 @@ async fn manual_external_start_no_retry_and_manual_stop_canceled() {
     let (cfg, cfg_path, runs) = systemd_config(
         tmp.path(),
         r#"
-[[repos]]
-name = "manual-fail"
-[repos.sync]
+[repos.manual-fail.sync]
 type = "shell_script"
 script = "/bin/true"
-interval = 3600
+interval = "1h"
 retry = 3
-retry_interval = 1
+retry_interval = "1s"
 
-[[repos]]
-name = "manual-stop"
-[repos.sync]
+[repos.manual-stop.sync]
 type = "shell_script"
 script = "/bin/true"
-interval = 3600
+interval = "1h"
 retry = 3
-retry_interval = 1
+retry_interval = "1s"
 "#,
     );
 
@@ -685,24 +666,23 @@ async fn reload_from_file_preserves_cli_overrides_and_drains_removed_active_repo
     // On-disk config has Docker Compose defaults (`local`, `/data/checkpoint.json`),
     // overridden at startup by CliOverrides (mirroring native host sisyphus.service).
     let initial_toml = r#"
-interval = 10
+[scheduler]
+poll_interval = "10s"
 concurrent_limit = 2
 checkpoint = "/data/checkpoint.json"
-exporter_address = ":8081"
 
-[[repos]]
-name = "alpha"
-[repos.sync]
+[metrics]
+listen = ":8081"
+
+[repos.alpha.sync]
 type = "shell_script"
 script = "/bin/true"
-interval = 3600
+interval = "1h"
 
-[[repos]]
-name = "beta"
-[repos.sync]
+[repos.beta.sync]
 type = "shell_script"
 script = "/bin/true"
-interval = 3600
+interval = "1h"
 "#;
     fs::write(&cfg_path, initial_toml).unwrap();
 
@@ -712,7 +692,7 @@ interval = 3600
         systemd_template: Some("sisyphus-sync@.service".to_owned()),
         systemd_slice: Some("sisyphus-sync.slice".to_owned()),
         runs_dir: Some(host_runs.clone()),
-        exporter_addresses: Some(vec!["127.0.0.1:8081".to_owned()]),
+        metrics_listen: Some(vec!["127.0.0.1:8081".to_owned()]),
         ..Default::default()
     };
 
@@ -727,26 +707,25 @@ interval = 3600
         .unwrap();
     assert!(host_ckpt.exists());
 
-    // Update on-disk config: remove alpha, add gamma, bump concurrent_limit=4, change exporter_address.
+    // Update on-disk config: remove alpha, add gamma, bump concurrent_limit=4, change metrics.listen.
     let updated_toml = r#"
-interval = 15
+[scheduler]
+poll_interval = "15s"
 concurrent_limit = 4
 checkpoint = "/data/checkpoint.json"
-exporter_address = ":9999"
 
-[[repos]]
-name = "beta"
-[repos.sync]
+[metrics]
+listen = ":9999"
+
+[repos.beta.sync]
 type = "shell_script"
 script = "/bin/true"
-interval = 3600
+interval = "1h"
 
-[[repos]]
-name = "gamma"
-[repos.sync]
+[repos.gamma.sync]
 type = "shell_script"
 script = "/bin/true"
-interval = 3600
+interval = "1h"
 "#;
     fs::write(&cfg_path, updated_toml).unwrap();
 
@@ -793,44 +772,36 @@ async fn listener_isolation_summary_visibility_and_unix_ctl() {
     let (cfg, cfg_path, _runs) = systemd_config(
         tmp.path(),
         r#"
-[[repos]]
-name = "visible-shell"
-[repos.sync]
+[repos.visible-shell.sync]
 type = "shell_script"
 script = "/bin/true"
-interval = 3600
+interval = "1h"
 
-[[repos]]
-name = "hidden-shell"
+[repos.hidden-shell]
 hidden = true
-[repos.sync]
+[repos.hidden-shell.sync]
 type = "shell_script"
 script = "/bin/true"
-interval = 3600
+interval = "1h"
 
-[[repos]]
-name = "disabled-shell"
+[repos.disabled-shell]
 disabled = true
-[repos.sync]
+[repos.disabled-shell.sync]
 type = "shell_script"
 script = "/bin/true"
-interval = 3600
+interval = "1h"
 
-[[repos]]
-name = "external-visible"
-[repos.sync]
+[repos.external-visible.sync]
 type = "external"
 
-[[repos]]
-name = "external-hidden"
+[repos.external-hidden]
 hidden = true
-[repos.sync]
+[repos.external-hidden.sync]
 type = "external"
 
-[[repos]]
-name = "external-disabled"
+[repos.external-disabled]
 disabled = true
-[repos.sync]
+[repos.external-disabled.sync]
 type = "external"
 "#,
     );
@@ -1035,16 +1006,15 @@ async fn legacy_local_backend_executes_script_and_updates_checkpoint_and_metrics
         &cfg_path,
         format!(
             r#"
-interval = 1
+[scheduler]
+poll_interval = "1s"
 concurrent_limit = 1
 checkpoint = "{ckpt}"
 
-[[repos]]
-name = "local-demo"
-[repos.sync]
+[repos.local-demo.sync]
 type = "shell_script"
 script = "{script}"
-interval = 3600
+interval = "1h"
 "#,
             ckpt = ckpt.display(),
             script = script.display(),
@@ -1113,20 +1083,16 @@ async fn summary_exposes_running_state_after_timeout_and_preserves_last_success_
     let (cfg, cfg_path, runs) = systemd_config(
         tmp.path(),
         r#"
-[[repos]]
-name = "s3-heavy"
-[repos.sync]
+[repos.s3-heavy.sync]
 type = "shell_script"
 script = "/bin/true"
-interval = 3600
+interval = "1h"
 retry = 2
-retry_interval = 30
+retry_interval = "30s"
 
-[[repos]]
-name = "ubuntu-cdimage"
-[repos.sync]
+[repos.ubuntu-cdimage.sync]
 type = "external"
-[repos.serve]
+[repos.ubuntu-cdimage.serve]
 mode = "redir"
 target = "{scheme}://ftp.sjtu.edu.cn/ubuntu-cd"
 "#,
@@ -1141,7 +1107,13 @@ target = "{scheme}://ftp.sjtu.edu.cn/ubuntu-cd"
     let inv1 = fake
         .unit_invocation_id("sisyphus-sync@s3-heavy.service")
         .unwrap();
-    fake.finish_unit("sisyphus-sync@s3-heavy.service", "success", "exited", 0, false);
+    fake.finish_unit(
+        "sisyphus-sync@s3-heavy.service",
+        "success",
+        "exited",
+        0,
+        false,
+    );
     let rec1 = make_record(
         &inv1,
         "sisyphus-sync@s3-heavy.service",
@@ -1169,7 +1141,13 @@ target = "{scheme}://ftp.sjtu.edu.cn/ubuntu-cd"
     let inv2 = fake
         .unit_invocation_id("sisyphus-sync@s3-heavy.service")
         .unwrap();
-    fake.finish_unit("sisyphus-sync@s3-heavy.service", "exit-code", "exited", 124, false);
+    fake.finish_unit(
+        "sisyphus-sync@s3-heavy.service",
+        "exit-code",
+        "exited",
+        124,
+        false,
+    );
     let rec2 = make_record(
         &inv2,
         "sisyphus-sync@s3-heavy.service",
@@ -1194,7 +1172,8 @@ target = "{scheme}://ftp.sjtu.edu.cn/ubuntu-cd"
     assert_eq!(st_fail.consecutive_failures, 1);
 
     let metrics_text = mgr.metrics().encode_text().unwrap();
-    let expected_metric_prefix = "sisyphus_worker_last_success_timestamp_seconds{worker=\"s3-heavy\"} ";
+    let expected_metric_prefix =
+        "sisyphus_worker_last_success_timestamp_seconds{worker=\"s3-heavy\"} ";
     let metric_line = metrics_text
         .lines()
         .find(|l| l.starts_with(expected_metric_prefix))
@@ -1229,4 +1208,94 @@ target = "{scheme}://ftp.sjtu.edu.cn/ubuntu-cd"
         st_ext.redirect_target.as_deref(),
         Some("{scheme}://ftp.sjtu.edu.cn/ubuntu-cd")
     );
+}
+
+#[tokio::test]
+async fn calendar_sync_interval_schedules_on_elapsed_boundary_and_waits_for_next() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path, runs) = systemd_config(
+        tmp.path(),
+        r#"
+[repos.cal-due.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = "daily UTC"
+retry = 1
+retry_interval = "5s"
+
+[repos.cal-future.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = "2199-01-01 00:00:00 UTC"
+"#,
+    );
+
+    // Seed `cal-due` with a last_invoke_time from 2 days ago (so a daily UTC boundary passed)
+    // and `cal-future` with a recent timestamp (next occurrence is in 2199).
+    let two_days_ago = Utc::now() - ChronoDuration::days(2);
+    let recent = Utc::now() - ChronoDuration::seconds(5);
+    fs::write(
+        tmp.path().join("checkpoint.json"),
+        serde_json::json!({
+            "worker_info": {
+                "cal-due": { "last_invoke_time": two_days_ago, "last_finished": two_days_ago, "result": true },
+                "cal-future": { "last_invoke_time": recent, "last_finished": recent, "result": true }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let fake = Arc::new(FakeSystemdClient::new());
+    let mgr =
+        Manager::new_systemd(cfg, Some(cfg_path), CliOverrides::default(), fake.clone()).unwrap();
+
+    // Check admin detail exposes normalized calendar spec, interval_secs=0, and next_run_at.
+    let detail_due = mgr.get_worker("cal-due").unwrap();
+    assert_eq!(detail_due.interval, "*-*-* 00:00:00 UTC");
+    assert_eq!(detail_due.interval_secs, 0);
+    assert_eq!(detail_due.retry_interval, "5s");
+    assert!(detail_due.next_run_at.is_some());
+
+    let detail_future = mgr.get_worker("cal-future").unwrap();
+    assert_eq!(detail_future.interval, "2199-01-01 00:00:00 UTC");
+    assert_eq!(detail_future.interval_secs, 0);
+
+    // Prometheus gauge reports 0 for calendar-scheduled workers.
+    let metrics_text = mgr.metrics().encode_text().unwrap();
+    assert!(metrics_text.contains("sisyphus_worker_interval_seconds{worker=\"cal-due\"} 0"));
+
+    // Tick 1: `cal-due` is due and launches; `cal-future` waits until 2199.
+    mgr.reconcile_once().await.unwrap();
+    assert_eq!(fake.started_units(), vec!["sisyphus-sync@cal-due.service"]);
+
+    // Complete `cal-due` -> next_run_at moves past today's UTC midnight, so Tick 2 does not re-launch.
+    let inv = fake
+        .unit_invocation_id("sisyphus-sync@cal-due.service")
+        .unwrap();
+    fake.finish_unit(
+        "sisyphus-sync@cal-due.service",
+        "success",
+        "exited",
+        0,
+        false,
+    );
+    write_record(
+        &runs,
+        &make_record(
+            &inv,
+            "sisyphus-sync@cal-due.service",
+            "cal-due",
+            "cal-due",
+            "success",
+            "exited",
+            0,
+            Outcome::Success,
+        ),
+    )
+    .unwrap();
+    mgr.reconcile_once().await.unwrap();
+    assert_eq!(fake.started_units().len(), 1);
+    let after_detail = mgr.get_worker("cal-due").unwrap();
+    assert!(after_detail.next_run_at.unwrap() > Utc::now());
 }

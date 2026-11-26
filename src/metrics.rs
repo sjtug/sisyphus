@@ -26,7 +26,7 @@ pub struct WorkerMetricsSnapshot {
     pub last_success_time: Option<DateTime<Utc>>,
     pub last_duration_secs: f64,
     pub current_start_time: Option<DateTime<Utc>>,
-    pub interval_secs: u64,
+    pub interval_secs: f64,
     pub retry_attempt: u32,
     pub consecutive_failures: u32,
     pub memory_bytes: u64,
@@ -341,7 +341,7 @@ impl ManagerMetricsCollector {
             ),
             (
                 "sisyphus_worker_interval_seconds",
-                "Configured sync interval in seconds.",
+                "Configured fixed sync interval in seconds (0 for calendar schedules).",
             ),
             (
                 "sisyphus_worker_retry_attempt",
@@ -567,9 +567,9 @@ impl Collector for ManagerMetricsCollector {
                 ),
                 gauge_family_workers(
                     "sisyphus_worker_interval_seconds",
-                    "Configured sync interval in seconds.",
+                    "Configured fixed sync interval in seconds (0 for calendar schedules).",
                     ws,
-                    |w| w.interval_secs as f64,
+                    |w| w.interval_secs,
                 ),
                 gauge_family_workers(
                     "sisyphus_worker_retry_attempt",
@@ -639,7 +639,7 @@ mod tests {
                 running: true,
                 last_result: true,
                 last_exit_code: Some(0),
-                interval_secs: 3600,
+                interval_secs: 3600.0,
                 memory_bytes: 1024,
                 tasks_current: 2,
                 ..Default::default()

@@ -71,11 +71,11 @@ mod tests {
             "sisyphus-sync.slice",
             "--runs-dir",
             "/var/lib/mirror/sisyphus/runs",
-            "--jsonapi",
+            "--public-api-listen",
             "172.31.0.1:7001",
-            "--unix-socket",
+            "--admin-unix-socket",
             "/run/sisyphus/sisyphus.sock",
-            "--exporter",
+            "--metrics-listen",
             "127.0.0.1:8081,172.31.0.1:8081",
         ])
         .unwrap();
@@ -91,8 +91,13 @@ mod tests {
             Some("sisyphus-sync@.service")
         );
         assert_eq!(
-            args.exporter.as_deref(),
+            args.metrics_listen.as_deref(),
             Some("127.0.0.1:8081,172.31.0.1:8081")
+        );
+        assert_eq!(args.public_api_listen.as_deref(), Some("172.31.0.1:7001"));
+        assert_eq!(
+            args.admin_unix_socket,
+            Some(PathBuf::from("/run/sisyphus/sisyphus.sock"))
         );
 
         // `sisyphus exec` with --instance

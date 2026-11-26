@@ -1,6 +1,3 @@
-[[repos]]
-name = "missing-sync-type"
-
-[repos.sync]
+[repos.missing-sync-type.sync]
 script = "/worker-script/rsync.sh"
-interval = 3600
+interval = "1h"

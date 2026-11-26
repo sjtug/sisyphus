@@ -64,11 +64,10 @@ class TestSisyphusSchemaBinding(unittest.TestCase):
 
         # Verify top-level settings and declared_storage_paths are serialized directly from core Config.
         for key in (
-            "interval",
             "log_level",
-            "concurrent_limit",
-            "exporter_address",
-            "json_api",
+            "scheduler",
+            "metrics",
+            "api",
             "executor",
             "repos",
             "declared_storage_paths",
@@ -85,11 +84,10 @@ path = "/srv/unused-sync"
 [presets.serve.unused_serve]
 path = "/srv/unused-serve"
 
-[[repos]]
-name = "demo"
-[repos.sync]
+[repos.demo.sync]
 type = "external"
-[repos.serve]
+
+[repos.demo.serve]
 mode = "default"
 path = "/srv/demo"
 """
@@ -140,6 +138,64 @@ path = "/srv/demo"
                 sisyphus_schema.load_config(broken)
             self.assertIsInstance(ctx.exception, ValueError)
             self.assertIn("broken-syntax.toml", str(ctx.exception))
+
+    def test_systemd_time_spans_and_calendar_events(self) -> None:
+        cfg = sisyphus_schema.loads_config(
+            """
+[scheduler]
+poll_interval = "10s"
+
+[metrics]
+listen = [":8081", "127.0.0.1:8081"]
+
+[api.public]
+listen = "172.31.0.1:7001"
+
+[api.admin]
+unix_socket = "/run/sisyphus/sisyphus.sock"
+
+[executor.systemd]
+record_missing_grace = "1min 30s"
+
+[defaults.sync]
+type = "shell_script"
+retry_interval = "45s"
+
+[repos.span-repo.sync]
+script = "/worker-script/a.sh"
+interval = "6h"
+
+[repos.cal-repo.sync]
+script = "/worker-script/b.sh"
+interval = "daily UTC"
+retry_interval = "0s"
+"""
+        )
+        self.assertEqual(cfg["scheduler"]["poll_interval"], "10s")
+        self.assertEqual(cfg["metrics"]["listen"], [":8081", "127.0.0.1:8081"])
+        self.assertEqual(cfg["api"]["public"]["listen"], ["172.31.0.1:7001"])
+        self.assertEqual(
+            cfg["api"]["admin"]["unix_socket"], "/run/sisyphus/sisyphus.sock"
+        )
+        self.assertEqual(cfg["executor"]["systemd"]["record_missing_grace"], "1min 30s")
+        self.assertEqual(cfg["repos"][0]["sync"]["interval"], "6h")
+        self.assertEqual(cfg["repos"][0]["sync"]["retry_interval"], "45s")
+        self.assertEqual(cfg["repos"][1]["sync"]["interval"], "*-*-* 00:00:00 UTC")
+        self.assertEqual(cfg["repos"][1]["sync"]["retry_interval"], "0s")
+
+        for bad in (
+            '[scheduler]\npoll_interval = "daily"\n',
+            '[scheduler]\npoll_interval = "0s"\n',
+            "[scheduler]\npoll_interval = 10\n",
+            "log_level = 4\n",
+            '[repos.a.sync]\ntype = "shell_script"\nscript = "/bin/true"\ninterval = "*/6:00"\n',
+            '[repos.a.sync]\ntype = "shell_script"\nscript = "/bin/true"\ninterval = 3600\n',
+        ):
+            with (
+                self.subTest(bad=bad),
+                self.assertRaises(sisyphus_schema.ConfigError),
+            ):
+                sisyphus_schema.loads_config(bad)
 
 
 if __name__ == "__main__":

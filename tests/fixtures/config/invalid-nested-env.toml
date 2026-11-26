@@ -1,10 +1,7 @@
-[[repos]]
-name = "nested-env"
-
-[repos.sync]
+[repos.nested-env.sync]
 type = "shell_script"
 script = "/worker-script/rsync.sh"
-interval = 3600
+interval = "1h"
 
-[repos.sync.env.nested]
+[repos.nested-env.sync.env.nested]
 key = "value"

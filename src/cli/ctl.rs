@@ -273,6 +273,9 @@ fn print_single_worker(w: &WorkerDetail) {
         w.last_exit_code,
         w.consecutive_failures
     );
+    if !w.interval.is_empty() {
+        println!("Interval: {}", w.interval);
+    }
     if let Some(inv) = &w.invocation_id {
         println!("InvocationID: {inv}");
     }
@@ -287,6 +290,12 @@ fn print_single_worker(w: &WorkerDetail) {
     }
     if let Some(att_fin) = w.last_attempt_finished {
         println!("LastAttemptFinished: {att_fin}");
+    }
+    if !w.running
+        && !w.stopping
+        && let Some(next_run) = w.next_run_at
+    {
+        println!("NextRunAt: {next_run}");
     }
     if let Some(next) = w.next_retry_at {
         println!(

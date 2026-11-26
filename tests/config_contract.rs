@@ -77,3 +77,28 @@ fn invalid_fixtures_are_rejected() {
         );
     }
 }
+
+#[test]
+fn example_config_parses_cleanly() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/sisyphus-schema/config.example.toml");
+    let raw = fs::read_to_string(&path).expect("read crates/sisyphus-schema/config.example.toml");
+    let cfg = Config::from_toml_str(&raw).expect("config.example.toml should parse");
+    assert_eq!(cfg.scheduler.poll_interval.to_string(), "10s");
+    assert_eq!(cfg.metrics.listen, vec![":8081"]);
+    assert_eq!(cfg.api.public.listen, vec!["172.31.0.1:7001"]);
+    assert_eq!(
+        cfg.api.admin.unix_socket.as_deref(),
+        Some(Path::new("/run/sisyphus/sisyphus.sock"))
+    );
+    assert_eq!(cfg.executor.systemd.record_missing_grace.to_string(), "30s");
+    let rsync_repo = cfg.find_repo("example/rsync").expect("example/rsync repo");
+    assert_eq!(
+        rsync_repo.sync.interval.as_ref().map(ToString::to_string),
+        Some("1h".to_owned())
+    );
+    assert_eq!(
+        rsync_repo.sync.retry_interval.map(|t| t.to_string()),
+        Some("1min".to_owned())
+    );
+}

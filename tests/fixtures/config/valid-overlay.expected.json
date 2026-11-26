@@ -5,9 +5,9 @@
       "sync": {
         "type": "shell_script",
         "script": "/worker-script/rsync.sh",
-        "interval": 3600,
+        "interval": "1h",
         "retry": 2,
-        "retry_interval": 30,
+        "retry_interval": "30s",
         "source": "rsync://example.org/alpha/",
         "path": "/srv/mirror/alpha",
         "env": {
@@ -36,9 +36,9 @@
       "sync": {
         "type": "shell_script",
         "script": "/worker-script/rsync.sh",
-        "interval": 7200,
+        "interval": "2h",
         "retry": 4,
-        "retry_interval": 60,
+        "retry_interval": "1min",
         "source": "rsync://example.org/beta/",
         "path": "/srv/mirror/beta-sync",
         "env": {

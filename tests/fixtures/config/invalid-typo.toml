@@ -1,8 +1,5 @@
-[[repos]]
-name = "typo-field"
-
-[repos.sync]
+[repos.typo-field.sync]
 type = "shell_script"
 script = "/worker-script/rsync.sh"
-interval = 3600
+interval = "1h"
 retri = 3

@@ -47,11 +47,9 @@ fn cli_rejects_ambiguous_or_missing_identity_and_missing_serve_config() {
         tmp.path(),
         "config.toml",
         r#"
-[[repos]]
-name = "demo"
-[repos.sync]
+[repos.demo.sync]
 type = "shell_script"
-interval = 60
+interval = "1min"
 script = "/bin/true"
 "#,
     );
@@ -91,16 +89,12 @@ fn exec_preserves_pid_and_exit_codes() {
             r#"
 [defaults.sync]
 type = "shell_script"
-interval = 60
+interval = "1min"
 
-[[repos]]
-name = "pid-check"
-[repos.sync]
+[repos.pid-check.sync]
 script = "{pid}"
 
-[[repos]]
-name = "fail-42"
-[repos.sync]
+[repos.fail-42.sync]
 script = "{exit42}"
 "#,
             pid = pid_script.display(),
@@ -157,16 +151,12 @@ fn exec_resolves_encoded_vs_literal_collision_without_fallback() {
             r#"
 [defaults.sync]
 type = "shell_script"
-interval = 60
+interval = "1min"
 
-[[repos]]
-name = "a/b"
-[repos.sync]
+[repos."a/b".sync]
 script = "{script}"
 
-[[repos]]
-name = "a_sb"
-[repos.sync]
+[repos.a_sb.sync]
 script = "{script}"
 "#,
             script = echo_name.display()
@@ -209,11 +199,9 @@ script = "{script}"
         "only-slash.toml",
         &format!(
             r#"
-[[repos]]
-name = "a/b"
-[repos.sync]
+[repos."a/b".sync]
 type = "shell_script"
-interval = 60
+interval = "1min"
 script = "{script}"
 "#,
             script = echo_name.display()
@@ -276,27 +264,25 @@ echo "LUG_CONFIG_JSON=${LUG_config_json:-<unset>}"
             r#"
 [defaults.sync]
 type = "shell_script"
-interval = 60
+interval = "1min"
 [defaults.sync.env]
 true_flag = true
 false_flag = true
 
-[[repos]]
-name = "a/_b"
-[repos.sync]
+[repos."a/_b".sync]
 script = '''{script} "$EXPAND_ME" '$EXPAND_ME' ";not-a-cmd"'''
 source = "rsync://example.org/ab/"
 path = "/srv/ab"
-[repos.sync.env]
+[repos."a/_b".sync.env]
 false_flag = false
 count = 7
 target = "git@example.org:ab.git"
-[repos.serve]
+[repos."a/_b".serve]
 mode = "redir"
 target = "https://redir.example.org/ab"
 s3_bucket = "secret-bucket"
 no_redir_http = true
-[repos.mirrorz]
+[repos."a/_b".mirrorz]
 url = "https://mirrorz.example.org/ab"
 "#,
             script = dump_script.display()
@@ -407,17 +393,14 @@ fn exec_rejects_disabled_and_external_repos() {
         "disabled-external.toml",
         &format!(
             r#"
-[[repos]]
-name = "off"
+[repos.off]
 disabled = true
-[repos.sync]
+[repos.off.sync]
 type = "shell_script"
-interval = 60
+interval = "1min"
 script = "{script}"
 
-[[repos]]
-name = "ext"
-[repos.sync]
+[repos.ext.sync]
 type = "external"
 "#,
             script = ok_script.display()
@@ -477,17 +460,13 @@ fn exec_applies_rlimit_as_and_never_raises_hard_limit() {
             r#"
 [defaults.sync]
 type = "shell_script"
-interval = 60
+interval = "1min"
 
-[[repos]]
-name = "bounded"
-[repos.sync]
+[repos.bounded.sync]
 script = "{script}"
 rlimit_mem = "512MiB"
 
-[[repos]]
-name = "higher-than-hard"
-[repos.sync]
+[repos.higher-than-hard.sync]
 script = "{script}"
 rlimit_mem = "1GiB"
 "#,
@@ -583,16 +562,12 @@ fn exec_preserves_unrelated_non_utf8_env_without_panicking() {
             r#"
 [defaults.sync]
 type = "shell_script"
-interval = 60
+interval = "1min"
 
-[[repos]]
-name = "raw-env"
-[repos.sync]
+[repos.raw-env.sync]
 script = "{script}"
 
-[[repos]]
-name = "expand-raw"
-[repos.sync]
+[repos.expand-raw.sync]
 script = "{script} $RAW_NON_UTF8"
 "#,
             script = print_raw.display()

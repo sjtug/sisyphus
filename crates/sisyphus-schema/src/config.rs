@@ -1,7 +1,8 @@
 mod raw;
 pub mod size;
+pub mod time;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,17 +15,20 @@ use crate::systemd::{NamingError, unit_name, validate_template};
 
 use self::raw::{RawConfig, RawRepoConfig, ServePreset, SyncPreset};
 pub use self::size::{SizeParseError, parse_human_size};
+pub use self::time::{
+    CalendarSpec, CalendarTimezone, SyncInterval, TimeParseError, TimeSpan, format_time_span,
+    parse_calendar_spec, parse_sync_interval, parse_time_span,
+};
 
-pub const DEFAULT_INTERVAL: u64 = 10;
+pub const DEFAULT_POLL_INTERVAL: TimeSpan = TimeSpan::from_secs(10);
 pub const DEFAULT_CONCURRENT_LIMIT: usize = 5;
-pub const DEFAULT_EXPORTER_ADDRESS: &str = ":8080";
-pub const DEFAULT_JSON_API_ADDRESS: &str = ":7001";
+pub const DEFAULT_METRICS_LISTEN: &str = ":8080";
+pub const DEFAULT_PUBLIC_API_LISTEN: &str = ":7001";
 pub const DEFAULT_SYSTEMD_UNIT_TEMPLATE: &str = "sisyphus-sync@.service";
 pub const DEFAULT_SYSTEMD_SLICE: &str = "sisyphus-sync.slice";
-pub const DEFAULT_METRICS_POLL_INTERVAL: u64 = 15;
-pub const DEFAULT_RECORD_MISSING_GRACE: u64 = 30;
+pub const DEFAULT_RECORD_MISSING_GRACE: TimeSpan = TimeSpan::from_secs(30);
 pub const DEFAULT_RETRY: u32 = 3;
-pub const DEFAULT_RETRY_INTERVAL: u64 = 3;
+pub const DEFAULT_RETRY_INTERVAL: TimeSpan = TimeSpan::from_secs(3);
 
 pub const RESERVED_ENV_KEYS: &[&str] = &["name", "path", "source", "config_json"];
 pub const STORAGE_ENV_KEYS: &[&str] = &["mirror_path", "apt_mirror_path", "tmp_path"];
@@ -64,7 +68,7 @@ pub enum ConfigError {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LogLevel {
     Error,
@@ -73,73 +77,6 @@ pub enum LogLevel {
     Info,
     Debug,
     Trace,
-}
-
-impl<'de> Deserialize<'de> for LogLevel {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct LogLevelVisitor;
-
-        impl Visitor<'_> for LogLevelVisitor {
-            type Value = LogLevel;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(
-                    r#"one of "error", "warn", "info", "debug", "trace" or an integer 0..=5"#,
-                )
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                match v {
-                    "error" => Ok(LogLevel::Error),
-                    "warn" => Ok(LogLevel::Warn),
-                    "info" => Ok(LogLevel::Info),
-                    "debug" => Ok(LogLevel::Debug),
-                    "trace" => Ok(LogLevel::Trace),
-                    _ => Err(E::custom(format!(
-                        "invalid log_level {v:?}; expected one of error, warn, info, debug, trace"
-                    ))),
-                }
-            }
-
-            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                match v {
-                    0..=2 => Ok(LogLevel::Error),
-                    3 => Ok(LogLevel::Warn),
-                    4 => Ok(LogLevel::Info),
-                    5 => Ok(LogLevel::Debug),
-                    _ => Err(E::custom(format!(
-                        "invalid legacy numeric log_level {v}; expected 0..=5"
-                    ))),
-                }
-            }
-
-            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                match v {
-                    0..=2 => Ok(LogLevel::Error),
-                    3 => Ok(LogLevel::Warn),
-                    4 => Ok(LogLevel::Info),
-                    5 => Ok(LogLevel::Debug),
-                    _ => Err(E::custom(format!(
-                        "invalid legacy numeric log_level {v}; expected 0..=5"
-                    ))),
-                }
-            }
-        }
-
-        deserializer.deserialize_any(LogLevelVisitor)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -345,27 +282,32 @@ pub struct MirrorzConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct JsonApiConfig {
-    pub address: String,
-    pub addresses: Vec<String>,
-    pub unix_socket: Option<PathBuf>,
-    pub admin_address: Option<String>,
-    pub public_only_tcp: Option<bool>,
+pub struct SchedulerConfig {
+    pub poll_interval: TimeSpan,
+    pub concurrent_limit: usize,
+    pub checkpoint: Option<PathBuf>,
 }
 
-impl JsonApiConfig {
-    pub fn effective_addresses(&self) -> Vec<&str> {
-        if self.addresses.is_empty() {
-            vec![self.address.as_str()]
-        } else {
-            self.addresses.iter().map(String::as_str).collect()
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MetricsConfig {
+    pub listen: Vec<String>,
+}
 
-    pub fn effective_public_only_tcp(&self) -> bool {
-        self.public_only_tcp
-            .unwrap_or(self.unix_socket.is_some() || self.admin_address.is_some())
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PublicApiConfig {
+    pub listen: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AdminApiConfig {
+    pub listen: Vec<String>,
+    pub unix_socket: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApiConfig {
+    pub public: PublicApiConfig,
+    pub admin: AdminApiConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -374,8 +316,7 @@ pub struct SystemdExecutorConfig {
     pub slice: String,
     pub runs_dir: Option<PathBuf>,
     pub stop_on_exit: bool,
-    pub metrics_poll_interval: u64,
-    pub record_missing_grace: u64,
+    pub record_missing_grace: TimeSpan,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -389,9 +330,9 @@ pub struct ResolvedSyncConfig {
     #[serde(rename = "type")]
     pub sync_type: SyncType,
     pub script: Option<String>,
-    pub interval: Option<u64>,
+    pub interval: Option<SyncInterval>,
     pub retry: Option<u32>,
-    pub retry_interval: Option<u64>,
+    pub retry_interval: Option<TimeSpan>,
     pub rlimit_mem: Option<String>,
     #[serde(skip_serializing)]
     pub rlimit_mem_bytes: Option<u64>,
@@ -405,7 +346,7 @@ impl ResolvedSyncConfig {
         self.retry.unwrap_or(DEFAULT_RETRY)
     }
 
-    pub fn effective_retry_interval(&self) -> u64 {
+    pub fn effective_retry_interval(&self) -> TimeSpan {
         self.retry_interval.unwrap_or(DEFAULT_RETRY_INTERVAL)
     }
 }
@@ -444,28 +385,24 @@ pub struct ResolvedReposView<'a> {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CliOverrides {
+    pub log_level: Option<LogLevel>,
     pub checkpoint: Option<PathBuf>,
     pub backend: Option<Backend>,
     pub systemd_template: Option<String>,
     pub systemd_slice: Option<String>,
     pub runs_dir: Option<PathBuf>,
-    pub json_api_addresses: Option<Vec<String>>,
-    pub unix_socket: Option<PathBuf>,
-    pub admin_address: Option<String>,
-    pub public_only_tcp: Option<bool>,
-    pub exporter_addresses: Option<Vec<String>>,
-    pub log_level: Option<LogLevel>,
+    pub metrics_listen: Option<Vec<String>>,
+    pub public_api_listen: Option<Vec<String>>,
+    pub admin_api_listen: Option<Vec<String>>,
+    pub admin_unix_socket: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Config {
-    pub interval: u64,
     pub log_level: LogLevel,
-    pub concurrent_limit: usize,
-    pub checkpoint: Option<PathBuf>,
-    pub exporter_address: String,
-    pub exporter_addresses: Vec<String>,
-    pub json_api: JsonApiConfig,
+    pub scheduler: SchedulerConfig,
+    pub metrics: MetricsConfig,
+    pub api: ApiConfig,
     pub executor: ExecutorConfig,
     pub repos: Vec<ResolvedRepo>,
     pub declared_storage_paths: Vec<DeclaredStoragePath>,
@@ -501,14 +438,6 @@ impl Config {
         Self::from_toml_str_with_overrides(&content, overrides)
     }
 
-    pub fn effective_exporter_addresses(&self) -> Vec<&str> {
-        if self.exporter_addresses.is_empty() {
-            vec![self.exporter_address.as_str()]
-        } else {
-            self.exporter_addresses.iter().map(String::as_str).collect()
-        }
-    }
-
     pub fn resolved_repos(&self) -> &[ResolvedRepo] {
         &self.repos
     }
@@ -523,71 +452,65 @@ impl Config {
 }
 
 fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Config, ConfigError> {
-    let interval = raw.interval.unwrap_or(DEFAULT_INTERVAL);
-    if interval == 0 {
-        return Err(ConfigError::Validation(
-            "top-level `interval` must be > 0".to_owned(),
-        ));
-    }
-
     let log_level = overrides
         .log_level
         .or(raw.log_level)
         .unwrap_or(LogLevel::Info);
 
-    let concurrent_limit = raw.concurrent_limit.unwrap_or(DEFAULT_CONCURRENT_LIMIT);
-    if concurrent_limit == 0 {
+    let poll_interval = raw.scheduler.poll_interval.unwrap_or(DEFAULT_POLL_INTERVAL);
+    if poll_interval.is_zero() {
         return Err(ConfigError::Validation(
-            "`concurrent_limit` must be > 0".to_owned(),
+            "`scheduler.poll_interval` must be > 0".to_owned(),
         ));
     }
 
-    let checkpoint = overrides.checkpoint.clone().or(raw.checkpoint);
+    let concurrent_limit = raw
+        .scheduler
+        .concurrent_limit
+        .unwrap_or(DEFAULT_CONCURRENT_LIMIT);
+    if concurrent_limit == 0 {
+        return Err(ConfigError::Validation(
+            "`scheduler.concurrent_limit` must be > 0".to_owned(),
+        ));
+    }
+
+    let checkpoint = overrides.checkpoint.clone().or(raw.scheduler.checkpoint);
     if let Some(cp) = &checkpoint {
-        validate_path("checkpoint", cp)?;
+        validate_path("scheduler.checkpoint", cp)?;
     }
 
-    let exporter_address = raw
-        .exporter_address
-        .unwrap_or_else(|| DEFAULT_EXPORTER_ADDRESS.to_owned());
-    reject_nul("exporter_address", &exporter_address)?;
-
-    let exporter_addresses = overrides
-        .exporter_addresses
+    let metrics_listen = overrides
+        .metrics_listen
         .clone()
-        .unwrap_or(raw.exporter_addresses);
-    for (idx, addr) in exporter_addresses.iter().enumerate() {
-        reject_nul(&format!("exporter_addresses[{idx}]"), addr)?;
-    }
+        .or_else(|| raw.metrics.listen.map(|l| l.0))
+        .unwrap_or_else(|| vec![DEFAULT_METRICS_LISTEN.to_owned()]);
+    validate_listen_addrs("metrics.listen", &metrics_listen)?;
 
-    let json_api_address = raw
-        .json_api
-        .address
-        .unwrap_or_else(|| DEFAULT_JSON_API_ADDRESS.to_owned());
-    reject_nul("json_api.address", &json_api_address)?;
-
-    let json_api_addresses = overrides
-        .json_api_addresses
+    let admin_listen = overrides
+        .admin_api_listen
         .clone()
-        .unwrap_or(raw.json_api.addresses);
-    for (idx, addr) in json_api_addresses.iter().enumerate() {
-        reject_nul(&format!("json_api.addresses[{idx}]"), addr)?;
-    }
+        .or_else(|| raw.api.admin.listen.map(|l| l.0))
+        .unwrap_or_default();
+    validate_listen_addrs("api.admin.listen", &admin_listen)?;
 
-    let unix_socket = overrides.unix_socket.clone().or(raw.json_api.unix_socket);
-    if let Some(sock) = &unix_socket {
-        validate_path("json_api.unix_socket", sock)?;
-    }
-
-    let admin_address = overrides
-        .admin_address
+    let admin_unix_socket = overrides
+        .admin_unix_socket
         .clone()
-        .or(raw.json_api.admin_address);
-    if let Some(addr) = &admin_address {
-        reject_nul("json_api.admin_address", addr)?;
+        .or(raw.api.admin.unix_socket);
+    if let Some(sock) = &admin_unix_socket {
+        validate_path("api.admin.unix_socket", sock)?;
     }
 
-    let public_only_tcp = overrides.public_only_tcp.or(raw.json_api.public_only_tcp);
+    let public_listen = if let Some(addrs) = &overrides.public_api_listen {
+        addrs.clone()
+    } else if let Some(addrs) = raw.api.public.listen {
+        addrs.0
+    } else if !admin_listen.is_empty() || admin_unix_socket.is_some() {
+        Vec::new()
+    } else {
+        vec![DEFAULT_PUBLIC_API_LISTEN.to_owned()]
+    };
+    validate_listen_addrs("api.public.listen", &public_listen)?;
 
     let backend = overrides
         .backend
@@ -619,29 +542,19 @@ fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Conf
     }
     if backend == Backend::Systemd && runs_dir.is_none() {
         return Err(ConfigError::Validation(
-            "`executor.systemd.runs_dir` must be set (or derivable from `checkpoint`) when `executor.backend = \"systemd\"`"
+            "`executor.systemd.runs_dir` must be set (or derivable from `scheduler.checkpoint`) when `executor.backend = \"systemd\"`"
                 .to_owned(),
         ));
     }
 
     let stop_on_exit = raw.executor.systemd.stop_on_exit.unwrap_or(false);
-    let metrics_poll_interval = raw
-        .executor
-        .systemd
-        .metrics_poll_interval
-        .unwrap_or(DEFAULT_METRICS_POLL_INTERVAL);
-    if metrics_poll_interval == 0 {
-        return Err(ConfigError::Validation(
-            "`executor.systemd.metrics_poll_interval` must be > 0".to_owned(),
-        ));
-    }
 
     let record_missing_grace = raw
         .executor
         .systemd
         .record_missing_grace
         .unwrap_or(DEFAULT_RECORD_MISSING_GRACE);
-    if record_missing_grace == 0 {
+    if record_missing_grace.is_zero() {
         return Err(ConfigError::Validation(
             "`executor.systemd.record_missing_grace` must be > 0".to_owned(),
         ));
@@ -683,18 +596,15 @@ fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Conf
         collect_serve_storage_paths(&ctx, preset.path.as_deref(), &mut declared_storage_paths);
     }
 
-    let mut seen_names = HashSet::with_capacity(raw.repos.len());
     let mut resolved_repos = Vec::with_capacity(raw.repos.len());
-
-    for (idx, repo) in raw.repos.into_iter().enumerate() {
+    for (name, repo) in raw.repos {
         let resolved = resolve_repo(
-            idx,
+            name,
             repo,
             &raw.defaults.sync,
             &raw.defaults.serve,
             &raw.presets.sync,
             &raw.presets.serve,
-            &mut seen_names,
             backend,
             &unit_template,
             &mut declared_storage_paths,
@@ -703,18 +613,23 @@ fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Conf
     }
 
     Ok(Config {
-        interval,
         log_level,
-        concurrent_limit,
-        checkpoint,
-        exporter_address,
-        exporter_addresses,
-        json_api: JsonApiConfig {
-            address: json_api_address,
-            addresses: json_api_addresses,
-            unix_socket,
-            admin_address,
-            public_only_tcp,
+        scheduler: SchedulerConfig {
+            poll_interval,
+            concurrent_limit,
+            checkpoint,
+        },
+        metrics: MetricsConfig {
+            listen: metrics_listen,
+        },
+        api: ApiConfig {
+            public: PublicApiConfig {
+                listen: public_listen,
+            },
+            admin: AdminApiConfig {
+                listen: admin_listen,
+                unix_socket: admin_unix_socket,
+            },
         },
         executor: ExecutorConfig {
             backend,
@@ -723,7 +638,6 @@ fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Conf
                 slice,
                 runs_dir,
                 stop_on_exit,
-                metrics_poll_interval,
                 record_missing_grace,
             },
         },
@@ -734,36 +648,29 @@ fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Conf
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_repo(
-    idx: usize,
+    name: String,
     repo: RawRepoConfig,
     default_sync: &SyncPreset,
     default_serve: &ServePreset,
     sync_presets: &BTreeMap<String, SyncPreset>,
     serve_presets: &BTreeMap<String, ServePreset>,
-    seen_names: &mut HashSet<String>,
     backend: Backend,
     unit_template: &str,
     declared_storage_paths: &mut Vec<DeclaredStoragePath>,
 ) -> Result<ResolvedRepo, ConfigError> {
-    reject_nul(&format!("repos[{idx}].name"), &repo.name)?;
-    if repo.name.trim().is_empty() {
-        return Err(ConfigError::Validation(format!(
-            "repos[{idx}].name must not be empty"
-        )));
-    }
-    if !seen_names.insert(repo.name.clone()) {
-        return Err(ConfigError::Validation(format!(
-            "duplicate repo name {:?}",
-            repo.name
-        )));
+    reject_nul("repos key", &name)?;
+    if name.trim().is_empty() {
+        return Err(ConfigError::Validation(
+            "repository name in `[repos.<name>]` must not be empty".to_owned(),
+        ));
     }
 
     if backend == Backend::Systemd {
-        unit_name(unit_template, &repo.name)?;
+        unit_name(unit_template, &name)?;
     }
 
-    let sync_ctx = format!("repos.{}.sync", repo.name);
-    let serve_ctx = format!("repos.{}.serve", repo.name);
+    let sync_ctx = format!("repos.{name}.sync");
+    let serve_ctx = format!("repos.{name}.serve");
     collect_sync_storage_paths(
         &sync_ctx,
         repo.sync.path.as_deref(),
@@ -779,11 +686,10 @@ fn resolve_repo(
     // 3-layer resolution for sync: defaults.sync -> presets.sync[p] -> repo.sync
     let mut merged_sync = default_sync.clone();
     for preset_name in &repo.sync.presets {
-        reject_nul(&format!("repos.{}.sync.presets", repo.name), preset_name)?;
+        reject_nul(&format!("repos.{name}.sync.presets"), preset_name)?;
         let preset = sync_presets.get(preset_name).ok_or_else(|| {
             ConfigError::Validation(format!(
-                "repo {:?} references unknown sync preset {:?}",
-                repo.name, preset_name
+                "repo {name:?} references unknown sync preset {preset_name:?}"
             ))
         })?;
         merged_sync.apply_preset(preset);
@@ -794,15 +700,15 @@ fn resolve_repo(
 
     let sync_type = merged_sync.sync_type.ok_or_else(|| {
         ConfigError::Validation(format!(
-            "repo {:?} is missing required field `sync.type`",
-            repo.name
+            "repo {name:?} is missing required field `sync.type`"
         ))
     })?;
 
-    if let Some(0) = merged_sync.interval {
+    if let Some(SyncInterval::TimeSpan(span)) = &merged_sync.interval
+        && span.is_zero()
+    {
         return Err(ConfigError::Validation(format!(
-            "repo {:?} `sync.interval` must be > 0",
-            repo.name
+            "repo {name:?} `sync.interval` must be > 0"
         )));
     }
 
@@ -812,15 +718,13 @@ fn resolve_repo(
                 Some(s) if !s.trim().is_empty() => {}
                 _ => {
                     return Err(ConfigError::Validation(format!(
-                        "repo {:?} with sync.type = \"shell_script\" requires non-empty `sync.script`",
-                        repo.name
+                        "repo {name:?} with sync.type = \"shell_script\" requires non-empty `sync.script`"
                     )));
                 }
             }
             if merged_sync.interval.is_none() {
                 return Err(ConfigError::Validation(format!(
-                    "repo {:?} with sync.type = \"shell_script\" requires `sync.interval`",
-                    repo.name
+                    "repo {name:?} with sync.type = \"shell_script\" requires `sync.interval`"
                 )));
             }
         }
@@ -831,7 +735,7 @@ fn resolve_repo(
         Some(raw_size) => {
             Some(
                 parse_human_size(raw_size).map_err(|source| ConfigError::InvalidSize {
-                    context: format!("repo {:?}", repo.name),
+                    context: format!("repo {name:?}"),
                     source,
                 })?,
             )
@@ -855,11 +759,10 @@ fn resolve_repo(
     // 3-layer resolution for serve: defaults.serve -> presets.serve[p] -> repo.serve
     let mut merged_serve = default_serve.clone();
     for preset_name in &repo.serve.presets {
-        reject_nul(&format!("repos.{}.serve.presets", repo.name), preset_name)?;
+        reject_nul(&format!("repos.{name}.serve.presets"), preset_name)?;
         let preset = serve_presets.get(preset_name).ok_or_else(|| {
             ConfigError::Validation(format!(
-                "repo {:?} references unknown serve preset {:?}",
-                repo.name, preset_name
+                "repo {name:?} references unknown serve preset {preset_name:?}"
             ))
         })?;
         merged_serve.apply_preset(preset);
@@ -886,14 +789,14 @@ fn resolve_repo(
     };
 
     if let Some(url) = &repo.mirrorz.url {
-        reject_nul(&format!("repos.{}.mirrorz.url", repo.name), url)?;
+        reject_nul(&format!("repos.{name}.mirrorz.url"), url)?;
     }
     if let Some(link_to) = &repo.mirrorz.link_to {
-        reject_nul(&format!("repos.{}.mirrorz.link_to", repo.name), link_to)?;
+        reject_nul(&format!("repos.{name}.mirrorz.link_to"), link_to)?;
     }
 
     Ok(ResolvedRepo {
-        name: repo.name,
+        name,
         disabled: repo.disabled,
         hidden: repo.hidden,
         sync: resolved_sync,
@@ -903,6 +806,13 @@ fn resolve_repo(
 }
 
 fn validate_sync_layer(ctx: &str, layer: &SyncPreset) -> Result<(), ConfigError> {
+    if let Some(SyncInterval::TimeSpan(span)) = &layer.interval
+        && span.is_zero()
+    {
+        return Err(ConfigError::Validation(format!(
+            "{ctx}.interval must be > 0"
+        )));
+    }
     if let Some(s) = &layer.script {
         reject_nul(&format!("{ctx}.script"), s)?;
     }
@@ -1012,6 +922,19 @@ fn validate_serve_layer(ctx: &str, layer: &ServePreset) -> Result<(), ConfigErro
     Ok(())
 }
 
+fn validate_listen_addrs(field: &str, addrs: &[String]) -> Result<(), ConfigError> {
+    for (idx, addr) in addrs.iter().enumerate() {
+        let entry_field = format!("{field}[{idx}]");
+        reject_nul(&entry_field, addr)?;
+        if addr.trim().is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "`{entry_field}` must not be empty"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_env_key(ctx: &str, key: &str) -> Result<(), ConfigError> {
     reject_nul(&format!("{ctx}.env key"), key)?;
     if RESERVED_ENV_KEYS.contains(&key) {
@@ -1089,14 +1012,14 @@ mod tests {
     #[test]
     fn parses_defaults_and_minimal_config() {
         let cfg = Config::from_toml_str("").unwrap();
-        assert_eq!(cfg.interval, DEFAULT_INTERVAL);
         assert_eq!(cfg.log_level, LogLevel::Info);
-        assert_eq!(cfg.concurrent_limit, DEFAULT_CONCURRENT_LIMIT);
-        assert_eq!(cfg.exporter_address, DEFAULT_EXPORTER_ADDRESS);
-        assert_eq!(cfg.effective_exporter_addresses(), vec![":8080"]);
-        assert_eq!(cfg.json_api.address, DEFAULT_JSON_API_ADDRESS);
-        assert_eq!(cfg.json_api.effective_addresses(), vec![":7001"]);
-        assert!(!cfg.json_api.effective_public_only_tcp());
+        assert_eq!(cfg.scheduler.poll_interval, DEFAULT_POLL_INTERVAL);
+        assert_eq!(cfg.scheduler.concurrent_limit, DEFAULT_CONCURRENT_LIMIT);
+        assert_eq!(cfg.scheduler.checkpoint, None);
+        assert_eq!(cfg.metrics.listen, vec![DEFAULT_METRICS_LISTEN]);
+        assert_eq!(cfg.api.public.listen, vec![DEFAULT_PUBLIC_API_LISTEN]);
+        assert!(cfg.api.admin.listen.is_empty());
+        assert_eq!(cfg.api.admin.unix_socket, None);
         assert_eq!(cfg.executor.backend, Backend::Local);
         assert_eq!(
             cfg.executor.systemd.unit_template,
@@ -1106,10 +1029,6 @@ mod tests {
         assert_eq!(cfg.executor.systemd.runs_dir, None);
         assert!(!cfg.executor.systemd.stop_on_exit);
         assert_eq!(
-            cfg.executor.systemd.metrics_poll_interval,
-            DEFAULT_METRICS_POLL_INTERVAL
-        );
-        assert_eq!(
             cfg.executor.systemd.record_missing_grace,
             DEFAULT_RECORD_MISSING_GRACE
         );
@@ -1117,46 +1036,84 @@ mod tests {
     }
 
     #[test]
-    fn parses_legacy_and_string_log_levels() {
-        assert_eq!(
-            Config::from_toml_str("log_level = 0").unwrap().log_level,
-            LogLevel::Error
-        );
-        assert_eq!(
-            Config::from_toml_str("log_level = 3").unwrap().log_level,
-            LogLevel::Warn
-        );
-        assert_eq!(
-            Config::from_toml_str("log_level = 4").unwrap().log_level,
-            LogLevel::Info
-        );
-        assert_eq!(
-            Config::from_toml_str("log_level = 5").unwrap().log_level,
-            LogLevel::Debug
-        );
-        assert_eq!(
-            Config::from_toml_str(r#"log_level = "trace""#)
-                .unwrap()
-                .log_level,
-            LogLevel::Trace
-        );
-        assert!(Config::from_toml_str("log_level = 6").is_err());
-        assert!(Config::from_toml_str("log_level = -1").is_err());
+    fn parses_string_log_levels_and_rejects_legacy_integers() {
+        for (raw, expected) in [
+            ("error", LogLevel::Error),
+            ("warn", LogLevel::Warn),
+            ("info", LogLevel::Info),
+            ("debug", LogLevel::Debug),
+            ("trace", LogLevel::Trace),
+        ] {
+            let cfg = Config::from_toml_str(&format!(r#"log_level = "{raw}""#)).unwrap();
+            assert_eq!(cfg.log_level, expected);
+        }
+        assert!(Config::from_toml_str("log_level = 4").is_err());
+        assert!(Config::from_toml_str("log_level = 0").is_err());
         assert!(Config::from_toml_str(r#"log_level = "verbose""#).is_err());
     }
 
     #[test]
-    fn resolves_three_layer_overlay_and_presence_tracking() {
+    fn parses_listen_string_or_list_and_api_defaults() {
+        // Admin-only config suppresses implicit default `:7001` on `api.public.listen`.
+        let admin_only = Config::from_toml_str(
+            r#"
+[metrics]
+listen = []
+
+[api.admin]
+listen = ":7001"
+"#,
+        )
+        .unwrap();
+        assert!(admin_only.metrics.listen.is_empty());
+        assert!(admin_only.api.public.listen.is_empty());
+        assert_eq!(admin_only.api.admin.listen, vec![":7001"]);
+
+        // List form works for all listen fields.
+        let lists = Config::from_toml_str(
+            r#"
+[metrics]
+listen = ["127.0.0.1:8081", "172.31.0.1:8081"]
+
+[api.public]
+listen = ["172.31.0.1:7001"]
+
+[api.admin]
+unix_socket = "/run/sisyphus/sisyphus.sock"
+listen = ["127.0.0.1:7002"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            lists.metrics.listen,
+            vec!["127.0.0.1:8081", "172.31.0.1:8081"]
+        );
+        assert_eq!(lists.api.public.listen, vec!["172.31.0.1:7001"]);
+        assert_eq!(lists.api.admin.listen, vec!["127.0.0.1:7002"]);
+        assert_eq!(
+            lists.api.admin.unix_socket,
+            Some(PathBuf::from("/run/sisyphus/sisyphus.sock"))
+        );
+
+        // Reject empty strings inside listen.
+        assert!(Config::from_toml_str("[metrics]\nlisten = \"\"").is_err());
+        assert!(Config::from_toml_str("[api.public]\nlisten = [\"  \"]").is_err());
+    }
+
+    #[test]
+    fn resolves_three_layer_overlay_and_preserves_repo_order() {
         let toml = r#"
-interval = 15
 log_level = "debug"
+
+[scheduler]
+poll_interval = "15s"
 concurrent_limit = 8
 checkpoint = "/var/lib/mirror/sisyphus/checkpoint.json"
 
 [defaults.sync]
 type = "shell_script"
 retry = 5
-retry_interval = 60
+retry_interval = "1min"
 env = { base = "from-default", shared = "default", keep = 2, flag = true }
 
 [defaults.serve]
@@ -1184,41 +1141,46 @@ extra_directives = ["s1_dir"]
 [presets.serve.s2]
 show_hidden = "/.well-known/*"
 
-[[repos]]
-name = "demo"
-[repos.sync]
+[repos."z/demo".sync]
 presets = ["p1", "p2"]
-interval = 3600
-path = "/srv/mirror/demo"
+interval = "1h"
+path = "/srv/mirror/z/demo"
 source = "rsync://example.com/demo"
 rlimit_mem = "512MiB"
 env = { keep = 4, repo_only = "ok" }
 
-[repos.serve]
+[repos."z/demo".serve]
 presets = ["s1", "s2"]
 strip_prefix = false
 extra_directives = []
 
-[repos.mirrorz]
+[repos."z/demo".mirrorz]
 url = "/demo-custom"
+
+[repos."a.second".sync]
+type = "external"
 "#;
 
         let cfg = Config::from_toml_str(toml).unwrap();
-        assert_eq!(cfg.repos.len(), 1);
+        assert_eq!(cfg.scheduler.poll_interval, TimeSpan::from_secs(15));
+        assert_eq!(cfg.repos.len(), 2);
+        // Declaration order is preserved (z/demo before a.second, not alphabetical).
+        assert_eq!(cfg.repos[0].name, "z/demo");
+        assert_eq!(cfg.repos[1].name, "a.second");
+
         let repo = &cfg.repos[0];
-        assert_eq!(repo.name, "demo");
         assert!(!repo.disabled);
         assert!(!repo.hidden);
 
         // Sync overlay: defaults -> p1 -> p2 -> repo
         assert_eq!(repo.sync.sync_type, SyncType::ShellScript);
         assert_eq!(repo.sync.script.as_deref(), Some("/worker-script/rsync.sh"));
-        assert_eq!(repo.sync.interval, Some(3600));
+        assert_eq!(repo.sync.interval, Some(SyncInterval::from_secs(3600)));
         assert_eq!(repo.sync.retry, Some(3));
-        assert_eq!(repo.sync.retry_interval, Some(60));
+        assert_eq!(repo.sync.retry_interval, Some(TimeSpan::from_secs(60)));
         assert_eq!(repo.sync.rlimit_mem.as_deref(), Some("512MiB"));
         assert_eq!(repo.sync.rlimit_mem_bytes, Some(512 * 1024 * 1024));
-        assert_eq!(repo.sync.path.as_deref(), Some("/srv/mirror/demo"));
+        assert_eq!(repo.sync.path.as_deref(), Some("/srv/mirror/z/demo"));
         assert_eq!(
             repo.sync.env.get("base"),
             Some(&ScalarValue::Str("from-default".to_owned()))
@@ -1239,8 +1201,7 @@ url = "/demo-custom"
 
         // Serve overlay: defaults -> s1 -> s2 -> repo
         assert_eq!(repo.serve.mode, ServeMode::RsyncGateway);
-        // Effective path falls back to sync.path when serve.path is omitted.
-        assert_eq!(repo.serve.path.as_deref(), Some("/srv/mirror/demo"));
+        assert_eq!(repo.serve.path.as_deref(), Some("/srv/mirror/z/demo"));
         assert_eq!(repo.serve.s3_bucket.as_deref(), Some("bucket-1"));
         assert!(!repo.serve.no_redir_http);
         assert!(!repo.serve.strip_prefix);
@@ -1248,12 +1209,11 @@ url = "/demo-custom"
             repo.serve.show_hidden,
             ShowHidden::Path("/.well-known/*".to_owned())
         );
-        // Explicit empty list replaces preset/default list.
         assert!(repo.serve.extra_directives.is_empty());
         assert_eq!(repo.mirrorz.url.as_deref(), Some("/demo-custom"));
         assert_eq!(repo.mirrorz.link_to, None);
 
-        // Derived runs_dir from checkpoint
+        // Derived runs_dir from scheduler.checkpoint
         assert_eq!(
             cfg.executor.systemd.runs_dir,
             Some(PathBuf::from("/var/lib/mirror/sisyphus/runs"))
@@ -1261,9 +1221,9 @@ url = "/demo-custom"
 
         // JSON parity export works and contains expected fields
         let json = serde_json::to_value(cfg.resolved_repos_view()).unwrap();
-        assert_eq!(json["repos"][0]["name"], "demo");
+        assert_eq!(json["repos"][0]["name"], "z/demo");
         assert_eq!(json["repos"][0]["sync"]["type"], "shell_script");
-        assert_eq!(json["repos"][0]["serve"]["path"], "/srv/mirror/demo");
+        assert_eq!(json["repos"][0]["serve"]["path"], "/srv/mirror/z/demo");
         assert_eq!(json["repos"][0]["serve"]["mode"], "rsync_gateway");
         assert_eq!(json["repos"][0]["mirrorz"]["url"], "/demo-custom");
         assert_eq!(json["repos"][0]["hidden"], false);
@@ -1273,14 +1233,13 @@ url = "/demo-custom"
     #[test]
     fn serve_path_explicit_overrides_sync_path() {
         let toml = r#"
-[[repos]]
-name = "custom-serve-path"
-[repos.sync]
+[repos.custom-serve-path.sync]
 type = "shell_script"
 script = "/worker-script/test.sh"
-interval = 60
+interval = "1min"
 path = "/srv/mirror/sync-dir"
-[repos.serve]
+
+[repos.custom-serve-path.serve]
 path = "/srv/mirror/serve-dir"
 "#;
         let cfg = Config::from_toml_str(toml).unwrap();
@@ -1297,10 +1256,10 @@ path = "/srv/mirror/serve-dir"
     #[test]
     fn shell_script_requires_script_and_interval_external_needs_neither() {
         let external_ok = r#"
-[[repos]]
-name = "ext"
+[repos.ext]
 disabled = true
-[repos.sync]
+
+[repos.ext.sync]
 type = "external"
 path = "/srv/mirror/ext"
 "#;
@@ -1311,44 +1270,151 @@ path = "/srv/mirror/ext"
         assert_eq!(cfg.repos[0].serve.path.as_deref(), Some("/srv/mirror/ext"));
 
         let missing_script = r#"
-[[repos]]
-name = "bad1"
-[repos.sync]
+[repos.bad1.sync]
 type = "shell_script"
-interval = 60
+interval = "1min"
 "#;
         assert!(Config::from_toml_str(missing_script).is_err());
 
         let missing_interval = r#"
-[[repos]]
-name = "bad2"
-[repos.sync]
+[repos.bad2.sync]
 type = "shell_script"
 script = "/worker-script/a.sh"
 "#;
         assert!(Config::from_toml_str(missing_interval).is_err());
 
         let zero_interval = r#"
-[[repos]]
-name = "bad3"
-[repos.sync]
+[repos.bad3.sync]
 type = "shell_script"
 script = "/worker-script/a.sh"
-interval = 0
+interval = "0s"
 "#;
         assert!(Config::from_toml_str(zero_interval).is_err());
     }
 
     #[test]
-    fn rejects_unknown_fields_with_path() {
-        let err = Config::from_toml_str("unknown_top = 1").unwrap_err();
-        assert!(matches!(err, ConfigError::Schema { .. }), "{err:?}");
+    fn parses_systemd_time_spans_calendar_events_and_rejects_legacy_integers() {
+        let toml = r#"
+[scheduler]
+poll_interval = "10s"
+
+[executor.systemd]
+record_missing_grace = "1min 30s"
+
+[defaults.sync]
+type = "shell_script"
+retry_interval = "45s"
+
+[repos.timespan-repo.sync]
+script = "/worker-script/a.sh"
+interval = "6h"
+
+[repos.calendar-repo.sync]
+script = "/worker-script/b.sh"
+interval = "daily UTC"
+retry_interval = "0s"
+
+[repos.unitless-str-repo.sync]
+script = "/worker-script/c.sh"
+interval = "3600"
+retry_interval = "60"
+"#;
+        let cfg = Config::from_toml_str(toml).unwrap();
+        assert_eq!(cfg.scheduler.poll_interval, TimeSpan::from_secs(10));
+        assert_eq!(
+            cfg.executor.systemd.record_missing_grace,
+            TimeSpan::from_secs(90)
+        );
+        assert_eq!(
+            cfg.repos[0].sync.interval,
+            Some(SyncInterval::from_secs(21_600))
+        );
+        assert_eq!(
+            cfg.repos[0].sync.retry_interval,
+            Some(TimeSpan::from_secs(45))
+        );
+        assert_eq!(
+            cfg.repos[1].sync.interval.as_ref().map(ToString::to_string),
+            Some("*-*-* 00:00:00 UTC".to_owned())
+        );
+        assert_eq!(cfg.repos[1].sync.retry_interval, Some(TimeSpan::ZERO));
+        assert_eq!(
+            cfg.repos[2].sync.interval,
+            Some(SyncInterval::from_secs(3600))
+        );
+        assert_eq!(
+            cfg.repos[2].sync.retry_interval,
+            Some(TimeSpan::from_secs(60))
+        );
+
+        // Legacy TOML integers, calendar expressions in non-sync fields, and zero values are rejected.
+        for bad in [
+            r#"[scheduler]
+poll_interval = 10"#,
+            r#"[scheduler]
+poll_interval = "daily""#,
+            r#"[scheduler]
+poll_interval = "0s""#,
+            r#"[executor.systemd]
+record_missing_grace = 30"#,
+            r#"[executor.systemd]
+record_missing_grace = "daily""#,
+            r#"[executor.systemd]
+record_missing_grace = "0s""#,
+            r#"[defaults.sync]
+retry_interval = 60"#,
+            r#"[defaults.sync]
+retry_interval = "daily""#,
+            r#"[presets.sync.unused]
+interval = "0s""#,
+            r#"[repos.legacy-int.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = 3600"#,
+            r#"[repos.bad-cal.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = "*/6:00""#,
+        ] {
+            assert!(
+                Config::from_toml_str(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_and_legacy_fields_with_path() {
+        for legacy in [
+            "unknown_top = 1",
+            r#"interval = "10s""#,
+            "concurrent_limit = 5",
+            r#"checkpoint = "/data/checkpoint.json""#,
+            r#"exporter_address = ":8081""#,
+            r#"[json_api]
+address = ":7001""#,
+            r#"[executor.systemd]
+metrics_poll_interval = "15s""#,
+            r#"[[repos]]
+name = "a"
+[repos.sync]
+type = "external""#,
+            r#"[repos.a]
+name = "a"
+[repos.a.sync]
+type = "external""#,
+        ] {
+            let err = Config::from_toml_str(legacy).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Schema { .. }),
+                "expected Schema error for {legacy:?}, got {err:?}"
+            );
+        }
 
         let bad_repo_field = r#"
-[[repos]]
-name = "a"
+[repos.a]
 typo_field = true
-[repos.sync]
+[repos.a.sync]
 type = "external"
 "#;
         let err = Config::from_toml_str(bad_repo_field).unwrap_err();
@@ -1368,11 +1434,9 @@ presets = ["nested_disallowed"]
     }
 
     #[test]
-    fn rejects_unknown_preset_and_duplicate_repo_name() {
+    fn rejects_unknown_preset_and_duplicate_or_blank_repo_name() {
         let unknown_sync_preset = r#"
-[[repos]]
-name = "a"
-[repos.sync]
+[repos.a.sync]
 type = "external"
 presets = ["does_not_exist"]
 "#;
@@ -1382,11 +1446,9 @@ presets = ["does_not_exist"]
         ));
 
         let unknown_serve_preset = r#"
-[[repos]]
-name = "a"
-[repos.sync]
+[repos.a.sync]
 type = "external"
-[repos.serve]
+[repos.a.serve]
 presets = ["missing_serve"]
 "#;
         assert!(matches!(
@@ -1395,17 +1457,19 @@ presets = ["missing_serve"]
         ));
 
         let duplicate = r#"
-[[repos]]
-name = "dup"
-[repos.sync]
+[repos.dup.sync]
 type = "external"
-[[repos]]
-name = "dup"
-[repos.sync]
+[repos.dup.sync]
+type = "external"
+"#;
+        assert!(Config::from_toml_str(duplicate).is_err());
+
+        let blank_name = r#"
+[repos."   ".sync]
 type = "external"
 "#;
         assert!(matches!(
-            Config::from_toml_str(duplicate).unwrap_err(),
+            Config::from_toml_str(blank_name).unwrap_err(),
             ConfigError::Validation(_)
         ));
     }
@@ -1415,9 +1479,7 @@ type = "external"
         for reserved in RESERVED_ENV_KEYS {
             let toml = format!(
                 r#"
-[[repos]]
-name = "a"
-[repos.sync]
+[repos.a.sync]
 type = "external"
 env = {{ {reserved} = "x" }}
 "#
@@ -1434,11 +1496,9 @@ env = {{ {reserved} = "x" }}
         for bad_key in ["\"\"", "\"1abc\"", "\"foo-bar\"", "\"a b\"", "\"a=b\""] {
             let toml = format!(
                 r#"
-[[repos]]
-name = "a"
-[repos.sync]
+[repos.a.sync]
 type = "external"
-[repos.sync.env]
+[repos.a.sync.env]
 {bad_key} = "x"
 "#
             );
@@ -1448,7 +1508,6 @@ type = "external"
             );
         }
 
-        // Reject nested table, array, datetime, non-finite floats, and NUL bytes in sync.env
         for bad_val in [
             "{ nested = 1 }",
             "[1, 2]",
@@ -1460,11 +1519,9 @@ type = "external"
         ] {
             let toml = format!(
                 r#"
-[[repos]]
-name = "a"
-[repos.sync]
+[repos.a.sync]
 type = "external"
-[repos.sync.env]
+[repos.a.sync.env]
 foo = {bad_val}
 "#
             );
@@ -1478,9 +1535,7 @@ foo = {bad_val}
     #[test]
     fn rejects_nul_in_strings_and_invalid_systemd_config() {
         let nul_name = r#"
-[[repos]]
-name = "a\u0000b"
-[repos.sync]
+[repos."a\u0000b".sync]
 type = "external"
 "#;
         assert!(Config::from_toml_str(nul_name).is_err());
@@ -1513,32 +1568,31 @@ backend = "systemd"
         writeln!(
             file,
             r#"
-interval = 10
+[scheduler]
+poll_interval = "10s"
+
 [executor]
 backend = "local"
 
-[[repos]]
-name = "test"
-[repos.sync]
+[repos.test.sync]
 type = "shell_script"
 script = "/worker-script/test.sh"
-interval = 3600
+interval = "1h"
 "#
         )
         .unwrap();
 
         let overrides = CliOverrides {
+            log_level: Some(LogLevel::Warn),
             checkpoint: Some(PathBuf::from("/var/lib/mirror/sisyphus/checkpoint.json")),
             backend: Some(Backend::Systemd),
             systemd_template: Some("sisyphus-sync-test@.service".to_owned()),
             systemd_slice: Some("sisyphus-sync-test.slice".to_owned()),
             runs_dir: None, // should derive from overridden checkpoint
-            json_api_addresses: Some(vec!["127.0.0.1:7001".to_owned()]),
-            unix_socket: Some(PathBuf::from("/run/sisyphus/admin.sock")),
-            admin_address: None,
-            public_only_tcp: None,
-            exporter_addresses: Some(vec!["127.0.0.1:8081".to_owned()]),
-            log_level: Some(LogLevel::Warn),
+            metrics_listen: Some(vec!["127.0.0.1:8081".to_owned()]),
+            public_api_listen: Some(vec!["127.0.0.1:7001".to_owned()]),
+            admin_api_listen: None,
+            admin_unix_socket: Some(PathBuf::from("/run/sisyphus/admin.sock")),
         };
 
         let cfg = Config::load_file(file.path(), &overrides).unwrap();
@@ -1553,9 +1607,13 @@ interval = 3600
             cfg.executor.systemd.runs_dir,
             Some(PathBuf::from("/var/lib/mirror/sisyphus/runs"))
         );
-        assert_eq!(cfg.json_api.effective_addresses(), vec!["127.0.0.1:7001"]);
-        assert!(cfg.json_api.effective_public_only_tcp());
-        assert_eq!(cfg.effective_exporter_addresses(), vec!["127.0.0.1:8081"]);
+        assert_eq!(cfg.api.public.listen, vec!["127.0.0.1:7001"]);
+        assert!(cfg.api.admin.listen.is_empty());
+        assert_eq!(
+            cfg.api.admin.unix_socket,
+            Some(PathBuf::from("/run/sisyphus/admin.sock"))
+        );
+        assert_eq!(cfg.metrics.listen, vec!["127.0.0.1:8081"]);
     }
 
     #[test]
@@ -1575,15 +1633,14 @@ env = { apt_mirror_path = "/srv/unused-apt" }
 [presets.serve.unused_serve]
 path = "/srv/unused-serve"
 
-[[repos]]
-name = "alpha"
-[repos.sync]
+[repos.alpha.sync]
 type = "shell_script"
 script = "/worker-script/test.sh"
-interval = 60
+interval = "1min"
 path = "/srv/alpha-sync"
 env = { mirror_path = "/srv/alpha-mirror", apt_mirror_path = "/srv/alpha-apt", tmp_path = "/srv/alpha-tmp", other = "ignored" }
-[repos.serve]
+
+[repos.alpha.serve]
 path = "/srv/alpha-serve"
 "#;
 
@@ -1667,15 +1724,11 @@ mirror_path = true
             r#"[presets.sync.unused.env]
 apt_mirror_path = 123
 "#,
-            r#"[[repos]]
-name = "a"
-[repos.sync]
+            r#"[repos.a.sync]
 type = "external"
 env = { tmp_path = false }
 "#,
-            r#"[[repos]]
-name = "b"
-[repos.sync]
+            r#"[repos.b.sync]
 type = "external"
 env = { mirror_path = 1.5 }
 "#,

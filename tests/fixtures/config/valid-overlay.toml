@@ -1,11 +1,13 @@
-interval = 10
 log_level = "info"
+
+[scheduler]
+poll_interval = "10s"
 concurrent_limit = 4
 
 [defaults.sync]
 type = "shell_script"
 retry = 5
-retry_interval = 60
+retry_interval = "1min"
 
 [defaults.sync.env]
 delete_before = true
@@ -21,7 +23,7 @@ extra_directives = ["header X-Layer default", "header X-Drop-Me yes"]
 
 [presets.sync.rsync_base]
 script = "/worker-script/rsync.sh"
-interval = 3600
+interval = "1h"
 retry = 4
 
 [presets.sync.rsync_base.env]
@@ -32,7 +34,7 @@ origin_tag = "rsync_base"
 
 [presets.sync.s3_tuned]
 retry = 2
-retry_interval = 30
+retry_interval = "30s"
 rlimit_mem = "2GiB"
 
 [presets.sync.s3_tuned.env]
@@ -49,45 +51,36 @@ mode = "rsync_gateway"
 s3_bucket = "bucket-preset"
 extra_directives = ["header X-Layer gateway_override"]
 
-[[repos]]
-name = "alpha"
-
-[repos.sync]
+[repos.alpha.sync]
 presets = ["rsync_base", "s3_tuned"]
 source = "rsync://example.org/alpha/"
 path = "/srv/mirror/alpha"
 
-[repos.sync.env]
+[repos.alpha.sync.env]
 delete_before = false
 extra_flag = true
 
-[repos.serve]
+[repos.alpha.serve]
 presets = ["cache_headers", "gateway_override"]
 
-[[repos]]
-name = "beta"
-
-[repos.sync]
+[repos.beta.sync]
 presets = ["rsync_base"]
 source = "rsync://example.org/beta/"
 path = "/srv/mirror/beta-sync"
-interval = 7200
+interval = "2h"
 
-[repos.serve]
+[repos.beta.serve]
 presets = ["cache_headers"]
 path = "/srv/mirror/beta-public"
 extra_directives = ["header X-Layer repo-beta", "header X-Second two"]
 
-[[repos]]
-name = "gamma-external"
-
-[repos.sync]
+[repos.gamma-external.sync]
 type = "external"
 
-[repos.serve]
+[repos.gamma-external.serve]
 mode = "redir"
 target = "https://upstream.example.org/gamma"
 
-[repos.mirrorz]
+[repos.gamma-external.mirrorz]
 url = "/gamma"
 link_to = "gamma-upstream"

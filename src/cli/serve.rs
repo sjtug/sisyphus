@@ -58,25 +58,21 @@ pub struct ServeArgs {
     #[arg(long = "runs-dir", value_name = "DIR")]
     pub runs_dir: Option<PathBuf>,
 
-    /// Override JSON API TCP listen address(es), comma-separated.
-    #[arg(short = 'j', long = "jsonapi", value_name = "ADDR[,ADDR...]")]
-    pub jsonapi: Option<String>,
+    /// Override public read-only API TCP listen address(es), comma-separated (empty to disable).
+    #[arg(long = "public-api-listen", value_name = "ADDR[,ADDR...]")]
+    pub public_api_listen: Option<String>,
 
     /// Override admin Unix socket path (mode 0600).
-    #[arg(long = "unix-socket", value_name = "PATH")]
-    pub unix_socket: Option<PathBuf>,
+    #[arg(long = "admin-unix-socket", value_name = "PATH")]
+    pub admin_unix_socket: Option<PathBuf>,
 
-    /// Optional dedicated TCP admin listen address.
-    #[arg(long = "admin-address", value_name = "ADDR")]
-    pub admin_address: Option<String>,
+    /// Override dedicated admin TCP API listen address(es), comma-separated (empty to disable).
+    #[arg(long = "admin-api-listen", value_name = "ADDR[,ADDR...]")]
+    pub admin_api_listen: Option<String>,
 
-    /// Force TCP JSON API listeners to mount ONLY the public summary route.
-    #[arg(long = "public-only-tcp")]
-    pub public_only_tcp: Option<bool>,
-
-    /// Override Prometheus exporter TCP listen address(es), comma-separated.
-    #[arg(short = 'e', long = "exporter", value_name = "ADDR[,ADDR...]")]
-    pub exporter: Option<String>,
+    /// Override Prometheus metrics TCP listen address(es), comma-separated (empty to disable).
+    #[arg(long = "metrics-listen", value_name = "ADDR[,ADDR...]")]
+    pub metrics_listen: Option<String>,
 
     /// Override log level (`error`, `warn`, `info`, `debug`, `trace`).
     #[arg(long = "log-level", value_name = "LEVEL")]
@@ -131,17 +127,16 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
     };
 
     let overrides = CliOverrides {
+        log_level: log_level_override,
         checkpoint: args.checkpoint,
         backend: args.backend.map(Into::into),
         systemd_template: args.systemd_template,
         systemd_slice: args.systemd_slice,
         runs_dir: args.runs_dir,
-        json_api_addresses: args.jsonapi.as_deref().map(split_csv),
-        unix_socket: args.unix_socket,
-        admin_address: args.admin_address,
-        public_only_tcp: args.public_only_tcp,
-        exporter_addresses: args.exporter.as_deref().map(split_csv),
-        log_level: log_level_override,
+        metrics_listen: args.metrics_listen.as_deref().map(split_csv),
+        public_api_listen: args.public_api_listen.as_deref().map(split_csv),
+        admin_api_listen: args.admin_api_listen.as_deref().map(split_csv),
+        admin_unix_socket: args.admin_unix_socket,
     };
 
     let config = Config::load_file(&config_path, &overrides)
@@ -153,24 +148,14 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
         config = %config_path.display(),
         backend = ?config.executor.backend,
         workers = config.repos.len(),
-        concurrent_limit = config.concurrent_limit,
+        concurrent_limit = config.scheduler.concurrent_limit,
         "starting Sisyphus"
     );
 
-    let json_api_addrs: Vec<String> = config
-        .json_api
-        .effective_addresses()
-        .into_iter()
-        .map(ToOwned::to_owned)
-        .collect();
-    let public_only_tcp = config.json_api.effective_public_only_tcp();
-    let admin_address = config.json_api.admin_address.clone();
-    let unix_socket = config.json_api.unix_socket.clone();
-    let exporter_addrs: Vec<String> = config
-        .effective_exporter_addresses()
-        .into_iter()
-        .map(ToOwned::to_owned)
-        .collect();
+    let public_api_addrs = config.api.public.listen.clone();
+    let admin_api_addrs = config.api.admin.listen.clone();
+    let admin_unix_socket = config.api.admin.unix_socket.clone();
+    let metrics_addrs = config.metrics.listen.clone();
 
     let manager: Arc<Manager> = match config.executor.backend {
         Backend::Systemd => {
@@ -197,16 +182,12 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
 
     let mut server_handles = Vec::new();
 
-    // 1. Bind bridge-facing / public TCP JSON API listener(s).
-    for addr in json_api_addrs {
+    // 1. Bind read-only public HTTP API listener(s).
+    for addr in public_api_addrs {
         let listener = listen_tcp(&addr)
-            .map_err(|err| format!("failed to bind JSON API listener {addr:?}: {err}"))?;
-        info!(address = %addr, public_only_tcp, "JSON API listening");
-        let app = if public_only_tcp {
-            public_router(api_state.clone())
-        } else {
-            admin_router(api_state.clone())
-        };
+            .map_err(|err| format!("failed to bind public API listener {addr:?}: {err}"))?;
+        info!(address = %addr, "public API listening");
+        let app = public_router(api_state.clone());
         let mut rx = shutdown_rx.clone();
         server_handles.push(tokio::spawn(async move {
             let res = axum::serve(listener, app)
@@ -215,13 +196,13 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
                 })
                 .await;
             if let Err(err) = res {
-                error!(address = %addr, error = %err, "JSON API server exited with error");
+                error!(address = %addr, error = %err, "public API server exited with error");
             }
         }));
     }
 
-    // 2. Bind optional dedicated TCP admin listener.
-    if let Some(addr) = admin_address {
+    // 2. Bind optional TCP admin API listener(s).
+    for addr in admin_api_addrs {
         let listener = listen_tcp(&addr)
             .map_err(|err| format!("failed to bind admin TCP listener {addr:?}: {err}"))?;
         info!(address = %addr, "admin TCP API listening");
@@ -241,7 +222,7 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
 
     // 3. Bind optional root-owned `0600` Unix admin socket.
     #[cfg(unix)]
-    let unix_socket_cleanup = if let Some(sock_path) = unix_socket {
+    let unix_socket_cleanup = if let Some(sock_path) = admin_unix_socket {
         let listener = crate::listen::listen_unix(&sock_path)
             .map_err(|err| format!("failed to bind admin Unix socket {sock_path:?}: {err}"))?;
         info!(socket = %sock_path.display(), "admin Unix socket listening (mode 0600)");
@@ -263,11 +244,11 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
         None
     };
 
-    // 4. Bind Prometheus exporter listener(s).
-    for addr in exporter_addrs {
+    // 4. Bind Prometheus metrics listener(s).
+    for addr in metrics_addrs {
         let listener = listen_tcp(&addr)
-            .map_err(|err| format!("failed to bind exporter listener {addr:?}: {err}"))?;
-        info!(address = %addr, "Prometheus exporter listening");
+            .map_err(|err| format!("failed to bind metrics listener {addr:?}: {err}"))?;
+        info!(address = %addr, "Prometheus metrics listening");
         let app = exporter_router(manager.clone());
         let mut rx = shutdown_rx.clone();
         server_handles.push(tokio::spawn(async move {
@@ -277,7 +258,7 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
                 })
                 .await;
             if let Err(err) = res {
-                error!(address = %addr, error = %err, "exporter server exited with error");
+                error!(address = %addr, error = %err, "metrics server exited with error");
             }
         }));
     }

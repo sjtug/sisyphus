@@ -557,60 +557,52 @@ mod tests {
             r#"
 [defaults.sync]
 type = "shell_script"
-interval = 60
+interval = "1min"
 retry = 3
-retry_interval = 10
+retry_interval = "10s"
 
 [defaults.sync.env]
 inherited_true = true
 overridden_false = true
 
-[[repos]]
-name = "a/b"
-[repos.sync]
+[repos."a/b".sync]
 script = '''/worker-script/sync.sh --flag "$CUSTOM_DIR/sub" '$CUSTOM_DIR/literal' --arg=${SIMPLE_VAR}'''
 source = "rsync://upstream.example/ab/"
 path = "/srv/mirrors/a/b"
 rlimit_mem = "256MiB"
-[repos.sync.env]
+
+[repos."a/b".sync.env]
 overridden_false = false
 count = 42
 ratio = 1.5
 target = "git@mirror.example:a/b.git"
-[repos.serve]
+
+[repos."a/b".serve]
 mode = "redir"
 target = "https://redirect.example/a/b"
 s3_bucket = "bucket-secret"
 no_redir_http = true
 extra_directives = ["header X-Test 1"]
-[repos.mirrorz]
+
+[repos."a/b".mirrorz]
 url = "https://mirrorz.example/a/b"
 link_to = "other"
 
-[[repos]]
-name = "a_sb"
-[repos.sync]
+[repos.a_sb.sync]
 script = "/worker-script/literal-a-sb.sh"
 
-[[repos]]
-name = "a/_b"
-[repos.sync]
+[repos."a/_b".sync]
 script = "/worker-script/slash-underscore.sh"
 
-[[repos]]
-name = "a_/b"
-[repos.sync]
+[repos."a_/b".sync]
 script = "/worker-script/underscore-slash.sh"
 
-[[repos]]
-name = "disabled-repo"
+[repos.disabled-repo]
 disabled = true
-[repos.sync]
+[repos.disabled-repo.sync]
 script = "/worker-script/disabled.sh"
 
-[[repos]]
-name = "external-repo"
-[repos.sync]
+[repos.external-repo.sync]
 type = "external"
 "#,
         )
@@ -666,11 +658,9 @@ type = "external"
     fn resolve_repo_never_falls_back_between_literal_and_instance() {
         let only_slash = Config::from_toml_str(
             r#"
-[[repos]]
-name = "a/b"
-[repos.sync]
+[repos."a/b".sync]
 type = "shell_script"
-interval = 60
+interval = "1min"
 script = "/bin/true"
 "#,
         )
@@ -690,11 +680,9 @@ script = "/bin/true"
 
         let only_literal = Config::from_toml_str(
             r#"
-[[repos]]
-name = "a_sb"
-[repos.sync]
+[repos.a_sb.sync]
 type = "shell_script"
-interval = 60
+interval = "1min"
 script = "/bin/true"
 "#,
         )
@@ -890,16 +878,12 @@ script = "/bin/true"
             r#"
 [defaults.sync]
 type = "shell_script"
-interval = 60
+interval = "1min"
 
-[[repos]]
-name = "ok"
-[repos.sync]
+[repos.ok.sync]
 script = "/bin/echo $GOOD"
 
-[[repos]]
-name = "bad-expand"
-[repos.sync]
+[repos.bad-expand.sync]
 script = "/bin/echo $RAW_BYTES"
 "#,
         )

@@ -1,0 +1,4 @@
+[repos.bad-interval.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+interval = "*/6:00"

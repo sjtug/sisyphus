@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
-use sisyphus_schema::config::{Backend, CliOverrides, Config, ResolvedRepo, ServeMode, SyncType};
+use sisyphus_schema::config::{
+    Backend, CliOverrides, Config, ResolvedRepo, ServeMode, SyncInterval, SyncType, TimeSpan,
+};
 use thiserror::Error;
 use tokio::sync::{Mutex, mpsc, watch};
 use tracing::{debug, error, info, warn};
@@ -22,7 +24,7 @@ use crate::systemd::{
     unit_name,
 };
 
-const DEFAULT_UNSPECIFIED_INTERVAL_SECS: u64 = 31_536_000; // 1 year, matching Go lug
+const DEFAULT_UNSPECIFIED_INTERVAL: TimeSpan = TimeSpan::from_secs(31_536_000); // 1 year, matching Go lug
 const CLOCK_SKEW_TOLERANCE_SECS: i64 = 2;
 
 /// Backwards-compatible public worker status emitted by `GET /sisyphus/v1/manager/summary`
@@ -107,11 +109,17 @@ pub struct WorkerDetail {
     pub last_duration_secs: f64,
     pub current_start_time: Option<DateTime<Utc>>,
     pub invocation_id: Option<String>,
+    #[serde(default)]
+    pub interval: String,
     pub interval_secs: u64,
     pub retry_limit: u32,
+    #[serde(default)]
+    pub retry_interval: String,
     pub retry_interval_secs: u64,
     pub current_attempt: u32,
     pub consecutive_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<DateTime<Utc>>,
     pub next_retry_at: Option<DateTime<Utc>>,
     pub memory_bytes: u64,
     pub memory_peak_bytes: u64,
@@ -130,6 +138,8 @@ pub struct WorkerDetail {
 pub struct ManagerDetail {
     pub running: bool,
     pub backend: Backend,
+    #[serde(default)]
+    pub interval: String,
     pub interval_secs: u64,
     pub concurrent_limit: usize,
     pub active_workers: usize,
@@ -278,19 +288,40 @@ impl RepoEntry {
         }
     }
 
-    fn interval_secs(&self) -> u64 {
+    fn sync_interval(&self) -> SyncInterval {
         self.repo
             .sync
             .interval
-            .unwrap_or(DEFAULT_UNSPECIFIED_INTERVAL_SECS)
+            .clone()
+            .unwrap_or(SyncInterval::TimeSpan(DEFAULT_UNSPECIFIED_INTERVAL))
+    }
+
+    fn interval_secs(&self) -> u64 {
+        self.sync_interval().fixed_interval_secs()
+    }
+
+    fn interval_secs_f64(&self) -> f64 {
+        self.sync_interval().fixed_interval_secs_f64()
+    }
+
+    fn next_run_at(&self) -> Option<DateTime<Utc>> {
+        self.sync_interval().next_run_after(self.last_invoke_time)
+    }
+
+    fn is_due(&self, now: DateTime<Utc>) -> bool {
+        self.sync_interval().is_due(self.last_invoke_time, now)
     }
 
     fn retry_limit(&self) -> u32 {
         self.repo.sync.effective_retry().max(1)
     }
 
-    fn retry_interval_secs(&self) -> u64 {
+    fn retry_interval(&self) -> TimeSpan {
         self.repo.sync.effective_retry_interval()
+    }
+
+    fn retry_interval_secs(&self) -> u64 {
+        self.retry_interval().as_secs()
     }
 }
 
@@ -302,11 +333,10 @@ struct ImmutableStartupConfig {
     slice: String,
     runs_dir: Option<PathBuf>,
     checkpoint: Option<PathBuf>,
-    json_api_addresses: Vec<String>,
-    unix_socket: Option<PathBuf>,
-    admin_address: Option<String>,
-    public_only_tcp: bool,
-    exporter_addresses: Vec<String>,
+    public_api_listen: Vec<String>,
+    admin_api_listen: Vec<String>,
+    admin_unix_socket: Option<PathBuf>,
+    metrics_listen: Vec<String>,
 }
 
 impl ImmutableStartupConfig {
@@ -316,21 +346,11 @@ impl ImmutableStartupConfig {
             unit_template: cfg.executor.systemd.unit_template.clone(),
             slice: cfg.executor.systemd.slice.clone(),
             runs_dir: cfg.executor.systemd.runs_dir.clone(),
-            checkpoint: cfg.checkpoint.clone(),
-            json_api_addresses: cfg
-                .json_api
-                .effective_addresses()
-                .into_iter()
-                .map(ToOwned::to_owned)
-                .collect(),
-            unix_socket: cfg.json_api.unix_socket.clone(),
-            admin_address: cfg.json_api.admin_address.clone(),
-            public_only_tcp: cfg.json_api.effective_public_only_tcp(),
-            exporter_addresses: cfg
-                .effective_exporter_addresses()
-                .into_iter()
-                .map(ToOwned::to_owned)
-                .collect(),
+            checkpoint: cfg.scheduler.checkpoint.clone(),
+            public_api_listen: cfg.api.public.listen.clone(),
+            admin_api_listen: cfg.api.admin.listen.clone(),
+            admin_unix_socket: cfg.api.admin.unix_socket.clone(),
+            metrics_listen: cfg.metrics.listen.clone(),
         }
     }
 
@@ -363,23 +383,22 @@ impl ImmutableStartupConfig {
         }
         if self.checkpoint != other.checkpoint {
             warnings.push(format!(
-                "ignoring reload change to checkpoint ({:?} -> {:?}; restart required)",
+                "ignoring reload change to scheduler.checkpoint ({:?} -> {:?}; restart required)",
                 self.checkpoint, other.checkpoint
             ));
         }
-        if self.json_api_addresses != other.json_api_addresses
-            || self.unix_socket != other.unix_socket
-            || self.admin_address != other.admin_address
-            || self.public_only_tcp != other.public_only_tcp
+        if self.public_api_listen != other.public_api_listen
+            || self.admin_api_listen != other.admin_api_listen
+            || self.admin_unix_socket != other.admin_unix_socket
         {
             warnings.push(
-                "ignoring reload change to json_api listener configuration (restart required)"
+                "ignoring reload change to api listener configuration (restart required)"
                     .to_owned(),
             );
         }
-        if self.exporter_addresses != other.exporter_addresses {
+        if self.metrics_listen != other.metrics_listen {
             warnings.push(
-                "ignoring reload change to exporter listener addresses (restart required)"
+                "ignoring reload change to metrics listener addresses (restart required)"
                     .to_owned(),
             );
         }
@@ -403,7 +422,7 @@ enum BackendRuntime {
 
 struct ManagerInner {
     running: bool,
-    interval_secs: u64,
+    interval: TimeSpan,
     concurrent_limit: usize,
     checkpoint_path: Option<PathBuf>,
     config_reload_timestamp: DateTime<Utc>,
@@ -423,6 +442,7 @@ struct ManagerInner {
 struct ApiReadSnapshot {
     running: bool,
     backend: Backend,
+    interval: String,
     interval_secs: u64,
     concurrent_limit: usize,
     config_reload_timestamp: DateTime<Utc>,
@@ -461,8 +481,11 @@ impl Manager {
             .ok_or_else(|| "runs_dir is required for systemd backend".to_owned())?;
         let unit_template = config.executor.systemd.unit_template.clone();
         let stop_on_exit = config.executor.systemd.stop_on_exit;
-        let record_missing_grace =
-            ChronoDuration::seconds(config.executor.systemd.record_missing_grace as i64);
+        let record_missing_grace = config
+            .executor
+            .systemd
+            .record_missing_grace
+            .to_chrono_duration();
 
         let (wake_tx, wake_rx) = mpsc::channel(64);
         let backend = BackendRuntime::Systemd {
@@ -517,6 +540,7 @@ impl Manager {
         let startup_immutable = ImmutableStartupConfig::from_config(&config);
 
         let loaded_ckpt = config
+            .scheduler
             .checkpoint
             .as_deref()
             .and_then(|path| match load_checkpoint(path) {
@@ -558,9 +582,9 @@ impl Manager {
 
         let inner = ManagerInner {
             running: true,
-            interval_secs: config.interval,
-            concurrent_limit: config.concurrent_limit,
-            checkpoint_path: config.checkpoint,
+            interval: config.scheduler.poll_interval,
+            concurrent_limit: config.scheduler.concurrent_limit,
+            checkpoint_path: config.scheduler.checkpoint,
             config_reload_timestamp: now,
             worker_order,
             workers,
@@ -646,6 +670,7 @@ impl Manager {
         ManagerDetail {
             running: snap.running,
             backend: snap.backend,
+            interval: snap.interval.clone(),
             interval_secs: snap.interval_secs,
             concurrent_limit: snap.concurrent_limit,
             active_workers,
@@ -730,11 +755,11 @@ impl Manager {
             }
         };
 
-        let tick_secs = {
+        let tick_duration = {
             let inner = self.inner.lock().await;
-            inner.interval_secs.max(1)
+            inner.interval.as_duration().max(Duration::from_millis(1))
         };
-        let mut ticker = tokio::time::interval(Duration::from_secs(tick_secs));
+        let mut ticker = tokio::time::interval(tick_duration);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Consume immediate first tick (we just reconciled).
         ticker.tick().await;
@@ -1008,8 +1033,8 @@ impl Manager {
         // Filter pending queue to only keep active configured workers.
         inner.pending_queue.retain(|q| new_workers.contains_key(q));
 
-        inner.interval_secs = new_cfg.interval;
-        inner.concurrent_limit = new_cfg.concurrent_limit;
+        inner.interval = new_cfg.scheduler.poll_interval;
+        inner.concurrent_limit = new_cfg.scheduler.concurrent_limit;
         inner.config_reload_timestamp = now;
         inner.worker_order = new_order;
         inner.workers = new_workers;
@@ -1675,14 +1700,15 @@ impl Manager {
                 let max_attempts = entry.retry_limit();
                 if out.scheduled && out.attempt < max_attempts {
                     // Release concurrency slot during backoff and schedule next retry.
-                    let backoff = entry.retry_interval_secs();
+                    let backoff = entry.retry_interval();
                     entry.current_attempt = out.attempt;
-                    entry.next_retry_at = Some(now + ChronoDuration::seconds(backoff as i64));
+                    entry.next_retry_at = Some(now + backoff.to_chrono_duration());
                     warn!(
                         worker = %worker_name,
                         attempt = out.attempt,
                         max_attempts,
-                        retry_in_secs = backoff,
+                        retry_in = %backoff,
+                        retry_in_secs = backoff.as_secs(),
                         outcome = outcome.as_str(),
                         "sync attempt failed; releasing slot for retry backoff"
                     );
@@ -1734,11 +1760,8 @@ impl Manager {
                 if now >= retry_at {
                     due_retries.push(name.clone());
                 }
-            } else {
-                let interval = ChronoDuration::seconds(entry.interval_secs() as i64);
-                if (now - entry.last_invoke_time) >= interval {
-                    due_idle.push(name.clone());
-                }
+            } else if entry.is_due(now) {
+                due_idle.push(name.clone());
             }
         }
 
@@ -2036,7 +2059,7 @@ impl Manager {
                 } else {
                     None
                 },
-                interval_secs: entry.interval_secs(),
+                interval_secs: entry.interval_secs_f64(),
                 retry_attempt: if is_running || is_retrying {
                     entry.current_attempt
                 } else {
@@ -2103,7 +2126,8 @@ impl Manager {
             *a = ApiReadSnapshot {
                 running: inner.running,
                 backend: backend_kind,
-                interval_secs: inner.interval_secs,
+                interval: inner.interval.to_string(),
+                interval_secs: inner.interval.as_secs(),
                 concurrent_limit: inner.concurrent_limit,
                 config_reload_timestamp: inner.config_reload_timestamp,
                 pending_queue: inner.pending_queue.iter().cloned().collect(),
@@ -2209,11 +2233,14 @@ fn build_worker_detail(inner: &ManagerInner, name: &str) -> WorkerDetail {
             .outstanding
             .as_ref()
             .and_then(|o| o.invocation_id.clone()),
+        interval: entry.sync_interval().to_string(),
         interval_secs: entry.interval_secs(),
         retry_limit: entry.retry_limit(),
+        retry_interval: entry.retry_interval().to_string(),
         retry_interval_secs: entry.retry_interval_secs(),
         current_attempt: entry.current_attempt,
         consecutive_failures: entry.consecutive_failures,
+        next_run_at: entry.next_run_at(),
         next_retry_at: entry.next_retry_at,
         memory_bytes: entry.live.memory_current,
         memory_peak_bytes: entry.live.memory_peak,

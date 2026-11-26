@@ -1,15 +1,9 @@
-[[repos]]
-name = "dup-repo"
-
-[repos.sync]
+[repos.dup-repo.sync]
 type = "shell_script"
 script = "/worker-script/rsync.sh"
-interval = 3600
+interval = "1h"
 
-[[repos]]
-name = "dup-repo"
-
-[repos.sync]
+[repos.dup-repo.sync]
 type = "shell_script"
 script = "/worker-script/rsync.sh"
-interval = 7200
+interval = "2h"
