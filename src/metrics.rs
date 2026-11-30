@@ -30,6 +30,7 @@ pub struct WorkerMetricsSnapshot {
     pub retry_attempt: u32,
     pub consecutive_failures: u32,
     pub memory_bytes: u64,
+    pub memory_anon_bytes: u64,
     pub cpu_seconds: f64,
     pub io_read_bytes: u64,
     pub io_write_bytes: u64,
@@ -353,7 +354,11 @@ impl ManagerMetricsCollector {
             ),
             (
                 "sisyphus_worker_memory_bytes",
-                "Current cgroup memory usage in bytes for an active worker.",
+                "Current total cgroup memory usage in bytes (including reclaimable page and VFS slab cache) for an active worker.",
+            ),
+            (
+                "sisyphus_worker_memory_anon_bytes",
+                "Current anonymous cgroup memory usage (process RSS/heap, excluding page and slab cache) in bytes for an active worker.",
             ),
             (
                 "sisyphus_worker_cpu_seconds",
@@ -585,9 +590,15 @@ impl Collector for ManagerMetricsCollector {
                 ),
                 gauge_family_workers(
                     "sisyphus_worker_memory_bytes",
-                    "Current cgroup memory usage in bytes for an active worker.",
+                    "Current total cgroup memory usage in bytes (including reclaimable page and VFS slab cache) for an active worker.",
                     ws,
                     |w| w.memory_bytes as f64,
+                ),
+                gauge_family_workers(
+                    "sisyphus_worker_memory_anon_bytes",
+                    "Current anonymous cgroup memory usage (process RSS/heap, excluding page and slab cache) in bytes for an active worker.",
+                    ws,
+                    |w| w.memory_anon_bytes as f64,
                 ),
                 gauge_family_workers(
                     "sisyphus_worker_cpu_seconds",
@@ -641,6 +652,7 @@ mod tests {
                 last_exit_code: Some(0),
                 interval_secs: 3600.0,
                 memory_bytes: 1024,
+                memory_anon_bytes: 256,
                 tasks_current: 2,
                 ..Default::default()
             }],
@@ -686,5 +698,6 @@ mod tests {
         assert!(text.contains("sisyphus_runlog_record_missing_total{worker=\"kali\"} 1"));
         assert!(text.contains("sisyphus_manager_running 1"));
         assert!(text.contains("sisyphus_worker_memory_bytes{worker=\"kali\"} 1024"));
+        assert!(text.contains("sisyphus_worker_memory_anon_bytes{worker=\"kali\"} 256"));
     }
 }

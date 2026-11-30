@@ -3,6 +3,7 @@ pub mod dbus;
 pub mod fake;
 
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 
 use chrono::{DateTime, Utc};
@@ -102,6 +103,8 @@ pub struct UnitState {
     pub start_time: Option<DateTime<Utc>>,
     pub exit_time: Option<DateTime<Utc>>,
     pub memory_current: u64,
+    #[serde(default)]
+    pub memory_anon: u64,
     pub memory_peak: u64,
     pub cpu_usage_nsec: u64,
     pub io_read_bytes: u64,
@@ -177,6 +180,45 @@ pub trait SystemdClient: Send + Sync {
         &'a self,
         pattern: &'a str,
     ) -> BoxFuture<'a, Result<tokio::sync::mpsc::Receiver<()>, SystemdError>>;
+}
+
+/// Reads the cgroup v2 `anon` byte counter from `<cgroup_root>/<control_group>/memory.stat`.
+///
+/// Rejects empty, root (`"/"`), or parent-traversing `control_group` paths so an unloaded or
+/// inactive systemd unit (whose D-Bus `ControlGroup` property is `""`) never reads the host's
+/// root `/sys/fs/cgroup/memory.stat`. Returns `0` when the cgroup or `memory.stat` is absent.
+pub fn read_cgroup_memory_anon(cgroup_root: &Path, control_group: &str) -> u64 {
+    let rel = control_group.trim_start_matches('/');
+    if rel.is_empty() {
+        return 0;
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.components().any(|c| {
+        !matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    }) {
+        return 0;
+    }
+
+    let stat_path = cgroup_root.join(rel_path).join("memory.stat");
+    let Ok(contents) = std::fs::read_to_string(stat_path) else {
+        return 0;
+    };
+    parse_memory_stat_anon(&contents)
+}
+
+/// Parses the exact `anon <bytes>` line from cgroup v2 `memory.stat` contents (ignoring `anon_thp`).
+pub fn parse_memory_stat_anon(contents: &str) -> u64 {
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix("anon ")
+            && let Ok(val) = rest.trim().parse::<u64>()
+        {
+            return val;
+        }
+    }
+    0
 }
 
 #[cfg(test)]
@@ -272,5 +314,40 @@ mod tests {
         st.active_state = "failed".to_owned();
         assert!(!st.is_live());
         assert!(st.is_terminal());
+    }
+
+    #[test]
+    fn cgroup_memory_anon_parses_unit_stat_and_rejects_root_or_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        // Host root memory.stat must NEVER be read when ControlGroup is "" or "/".
+        std::fs::write(dir.path().join("memory.stat"), "anon 999999999\n").unwrap();
+
+        let unit_cg = dir
+            .path()
+            .join("sisyphus.slice/sisyphus-sync.slice/sisyphus-sync@alpine.service");
+        std::fs::create_dir_all(&unit_cg).unwrap();
+        std::fs::write(
+            unit_cg.join("memory.stat"),
+            "anon_thp 2097152\nfile 44000000000\nanon 12582912\nslab_reclaimable 500000000\n",
+        )
+        .unwrap();
+
+        assert_eq!(read_cgroup_memory_anon(dir.path(), ""), 0);
+        assert_eq!(read_cgroup_memory_anon(dir.path(), "/"), 0);
+        assert_eq!(read_cgroup_memory_anon(dir.path(), "../escape"), 0);
+        assert_eq!(
+            read_cgroup_memory_anon(
+                dir.path(),
+                "/sisyphus.slice/sisyphus-sync.slice/sisyphus-sync@alpine.service"
+            ),
+            12_582_912
+        );
+        assert_eq!(
+            read_cgroup_memory_anon(
+                dir.path(),
+                "/sisyphus.slice/sisyphus-sync.slice/sisyphus-sync@missing.service"
+            ),
+            0
+        );
     }
 }

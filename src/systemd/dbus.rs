@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -12,8 +13,10 @@ use zbus::{Connection, proxy};
 
 use super::{
     BoxFuture, SystemdClient, SystemdError, UnitState, exec_main_code_from_dbus,
-    matches_unit_pattern,
+    matches_unit_pattern, read_cgroup_memory_anon,
 };
+
+const CGROUP_V2_ROOT: &str = "/sys/fs/cgroup";
 
 const SYSTEMD_DEST: &str = "org.freedesktop.systemd1";
 const UNIT_IFACE: &str = "org.freedesktop.systemd1.Unit";
@@ -155,6 +158,13 @@ impl DbusSystemdClient {
 
         let raw_code = get_i32(&service_props, "ExecMainCode");
         let exec_main_status = get_i32(&service_props, "ExecMainStatus");
+        let memory_current = get_u64(&service_props, "MemoryCurrent");
+        let control_group = get_string(&service_props, "ControlGroup");
+        let memory_anon = if memory_current > 0 {
+            read_cgroup_memory_anon(Path::new(CGROUP_V2_ROOT), &control_group)
+        } else {
+            0
+        };
 
         Ok(UnitState {
             name: unit.to_owned(),
@@ -167,7 +177,8 @@ impl DbusSystemdClient {
             invocation_id: get_hex_bytes(&unit_props, "InvocationID"),
             start_time: usec_to_datetime(start_us),
             exit_time: usec_to_datetime(exit_us),
-            memory_current: get_u64(&service_props, "MemoryCurrent"),
+            memory_current,
+            memory_anon,
             memory_peak: get_u64(&service_props, "MemoryPeak"),
             cpu_usage_nsec: get_u64(&service_props, "CPUUsageNSec"),
             io_read_bytes: get_u64(&service_props, "IOReadBytes"),

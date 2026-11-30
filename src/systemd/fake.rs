@@ -73,6 +73,7 @@ impl FakeSystemdClient {
                     start_time: Some(now),
                     exit_time: None,
                     memory_current: 16 * 1024 * 1024,
+                    memory_anon: 4 * 1024 * 1024,
                     memory_peak: 24 * 1024 * 1024,
                     cpu_usage_nsec: 250_000_000,
                     io_read_bytes: 1024,
@@ -145,11 +146,21 @@ impl FakeSystemdClient {
         self.with_state(|st| {
             if let Some(u) = st.units.get_mut(unit) {
                 u.memory_current = memory_current;
+                u.memory_anon = u.memory_anon.min(memory_current);
                 u.memory_peak = memory_peak;
                 u.cpu_usage_nsec = cpu_usage_nsec;
                 u.io_read_bytes = io_read_bytes;
                 u.io_write_bytes = io_write_bytes;
                 u.tasks_current = tasks_current;
+            }
+        });
+    }
+
+    /// Updates anonymous RSS cgroup accounting counter on an active unit.
+    pub fn set_unit_memory_anon(&self, unit: &str, memory_anon: u64) {
+        self.with_state(|st| {
+            if let Some(u) = st.units.get_mut(unit) {
+                u.memory_anon = memory_anon;
             }
         });
     }
@@ -204,6 +215,7 @@ impl SystemdClient for FakeSystemdClient {
                         start_time: Some(now),
                         exit_time: None,
                         memory_current: 8 * 1024 * 1024,
+                        memory_anon: 2 * 1024 * 1024,
                         memory_peak: 8 * 1024 * 1024,
                         cpu_usage_nsec: 100_000_000,
                         io_read_bytes: 0,
