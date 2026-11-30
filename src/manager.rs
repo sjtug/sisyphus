@@ -1193,21 +1193,34 @@ impl Manager {
         // Apply live state to configured and draining repos; adopt external starts.
         for (name, entry) in inner.workers.iter_mut().chain(inner.draining.iter_mut()) {
             if let Some(unit) = live_units.get(name) {
-                entry.live = LiveRuntimeStats {
-                    active_state: unit.active_state.clone(),
-                    sub_state: unit.sub_state.clone(),
-                    stopping: unit.is_stopping(),
-                    start_time: unit.start_time,
-                    memory_current: unit.memory_current,
-                    memory_anon: unit.memory_anon,
-                    memory_peak: unit.memory_peak,
-                    cpu_usage_nsec: unit.cpu_usage_nsec,
-                    io_read_bytes: unit.io_read_bytes,
-                    io_write_bytes: unit.io_write_bytes,
-                    tasks_current: unit.tasks_current,
-                };
+                let already_consumed = !unit.invocation_id.is_empty()
+                    && entry.consumed_invocations.contains(&unit.invocation_id);
+                if already_consumed {
+                    debug!(
+                        worker = %name,
+                        unit = %unit.name,
+                        invocation_id = %unit.invocation_id,
+                        active_state = %unit.active_state,
+                        "ignoring lingering systemd unit for already-consumed invocation"
+                    );
+                    entry.live = LiveRuntimeStats::default();
+                    continue;
+                }
 
                 if let Some(out) = entry.outstanding.as_mut() {
+                    entry.live = LiveRuntimeStats {
+                        active_state: unit.active_state.clone(),
+                        sub_state: unit.sub_state.clone(),
+                        stopping: unit.is_stopping(),
+                        start_time: unit.start_time,
+                        memory_current: unit.memory_current,
+                        memory_anon: unit.memory_anon,
+                        memory_peak: unit.memory_peak,
+                        cpu_usage_nsec: unit.cpu_usage_nsec,
+                        io_read_bytes: unit.io_read_bytes,
+                        io_write_bytes: unit.io_write_bytes,
+                        tasks_current: unit.tasks_current,
+                    };
                     if out.invocation_id.is_none() && !unit.invocation_id.is_empty() {
                         out.invocation_id = Some(unit.invocation_id.clone());
                         dirty = true;
@@ -1215,7 +1228,31 @@ impl Manager {
                     if out.missing_since.take().is_some() {
                         dirty = true;
                     }
+                } else if unit.is_stopping() {
+                    // Never adopt a unit that is already deactivating (for example, while
+                    // ExecStopPost / cgroup teardown finishes). If it writes a RunRecord,
+                    // Step 2 (`RecordMatch::Untracked`) still ingests the completion.
+                    debug!(
+                        worker = %name,
+                        unit = %unit.name,
+                        invocation_id = %unit.invocation_id,
+                        "skipping adoption of deactivating systemd sync unit"
+                    );
+                    entry.live = LiveRuntimeStats::default();
                 } else {
+                    entry.live = LiveRuntimeStats {
+                        active_state: unit.active_state.clone(),
+                        sub_state: unit.sub_state.clone(),
+                        stopping: unit.is_stopping(),
+                        start_time: unit.start_time,
+                        memory_current: unit.memory_current,
+                        memory_anon: unit.memory_anon,
+                        memory_peak: unit.memory_peak,
+                        cpu_usage_nsec: unit.cpu_usage_nsec,
+                        io_read_bytes: unit.io_read_bytes,
+                        io_write_bytes: unit.io_write_bytes,
+                        tasks_current: unit.tasks_current,
+                    };
                     // Adopt external `systemctl start` (scheduled = false -> no auto-retry).
                     info!(
                         worker = %name,
@@ -1243,10 +1280,13 @@ impl Manager {
                 entry.live = LiveRuntimeStats::default();
             }
         }
-        // Any adopted external unit should be removed from pending_queue.
-        inner
-            .pending_queue
-            .retain(|name| !live_units.contains_key(name));
+        // Any active or adopted unit should be removed from pending_queue.
+        inner.pending_queue.retain(|name| {
+            inner
+                .workers
+                .get(name)
+                .is_none_or(|e| e.outstanding.is_none())
+        });
 
         // --- STEP 2: runlog::load_pending SECOND ---
         let pending = load_pending(&runs_dir).map_err(|e| e.to_string())?;
@@ -1576,6 +1616,7 @@ impl Manager {
             RecordMatch::Current => {
                 let entry = entry_mut(inner, &worker).expect("checked existence");
                 let out = entry.outstanding.take().expect("matched outstanding");
+                entry.live = LiveRuntimeStats::default();
                 let outcome = classify_outcome(
                     &record.service_result,
                     &record.exit_code,

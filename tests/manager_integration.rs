@@ -1299,3 +1299,117 @@ interval = "2199-01-01 00:00:00 UTC"
     let after_detail = mgr.get_worker("cal-due").unwrap();
     assert!(after_detail.next_run_at.unwrap() > Utc::now());
 }
+
+#[tokio::test]
+async fn does_not_readopt_consumed_or_deactivating_unit_after_runlog_record() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, cfg_path, runs) = systemd_config(
+        tmp.path(),
+        r#"
+[repos.alpha.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = "1h"
+
+[repos.beta.sync]
+type = "shell_script"
+script = "/bin/true"
+interval = "1h"
+"#,
+    );
+
+    let fake = Arc::new(FakeSystemdClient::new());
+    let mgr =
+        Manager::new_systemd(cfg, Some(cfg_path), CliOverrides::default(), fake.clone()).unwrap();
+
+    // Launch alpha and beta.
+    mgr.reconcile_once().await.unwrap();
+    let inv_alpha = fake
+        .unit_invocation_id("sisyphus-sync@alpha.service")
+        .unwrap();
+
+    // ExecStopPost writes the RunRecord while systemd still reports the unit as `deactivating`.
+    fake.with_state(|st| {
+        let u = st.units.get_mut("sisyphus-sync@alpha.service").unwrap();
+        u.active_state = "deactivating".to_owned();
+        u.sub_state = "stop-post".to_owned();
+    });
+    write_record(
+        &runs,
+        &make_record(
+            &inv_alpha,
+            "sisyphus-sync@alpha.service",
+            "alpha",
+            "alpha",
+            "success",
+            "exited",
+            0,
+            Outcome::Success,
+        ),
+    )
+    .unwrap();
+
+    // Tick 1: consumes RunRecord -> alpha completes with Success and clears outstanding.
+    mgr.reconcile_once().await.unwrap();
+    let d1 = mgr.get_worker("alpha").unwrap();
+    assert_eq!(d1.state, "idle");
+    assert_eq!(d1.last_outcome, Some(Outcome::Success));
+    assert_eq!(d1.consecutive_failures, 0);
+
+    // Tick 2: systemd is STILL reporting the consumed invocation in `deactivating` (or even
+    // briefly `active` before teardown). Must NOT re-adopt it!
+    mgr.reconcile_once().await.unwrap();
+    let d2 = mgr.get_worker("alpha").unwrap();
+    assert_eq!(d2.state, "idle");
+    assert!(!d2.running);
+    assert!(!d2.stopping);
+    assert!(d2.invocation_id.is_none());
+
+    // Tick 3: unit unloads cleanly; even past record_missing_grace, alpha stays Success (never Unknown).
+    fake.unload_unit("sisyphus-sync@alpha.service");
+    mgr.reconcile_once().await.unwrap();
+    let d3 = mgr.get_worker("alpha").unwrap();
+    assert_eq!(d3.state, "idle");
+    assert_eq!(d3.last_outcome, Some(Outcome::Success));
+    assert_eq!(d3.consecutive_failures, 0);
+    let metrics_text = mgr.metrics().encode_text().unwrap();
+    assert!(
+        !metrics_text.contains("sisyphus_record_missing_total{worker=\"alpha\"}"),
+        "must not emit record_missing for already-consumed deactivating unit: {metrics_text}"
+    );
+
+    // Also verify an untracked external unit already in `deactivating` is not adopted.
+    let inv_beta = fake
+        .unit_invocation_id("sisyphus-sync@beta.service")
+        .unwrap();
+    fake.finish_unit("sisyphus-sync@beta.service", "success", "exited", 0, false);
+    write_record(
+        &runs,
+        &make_record(
+            &inv_beta,
+            "sisyphus-sync@beta.service",
+            "beta",
+            "beta",
+            "success",
+            "exited",
+            0,
+            Outcome::Success,
+        ),
+    )
+    .unwrap();
+    mgr.reconcile_once().await.unwrap();
+
+    fake.insert_running_unit(
+        "sisyphus-sync@beta.service",
+        Some("ffffffffffffffffffffffffffffffff"),
+    );
+    fake.with_state(|st| {
+        let u = st.units.get_mut("sisyphus-sync@beta.service").unwrap();
+        u.active_state = "deactivating".to_owned();
+        u.sub_state = "stop-sigterm".to_owned();
+    });
+    mgr.reconcile_once().await.unwrap();
+    let db = mgr.get_worker("beta").unwrap();
+    assert_eq!(db.state, "idle");
+    assert!(db.invocation_id.is_none());
+}
