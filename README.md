@@ -19,7 +19,7 @@
 
 - **`sisyphus serve -c <file.kdl> ...`**: Scheduling daemon, split public/admin HTTP API, durable checkpointing, attempt deadline enforcement, and Prometheus exporter.
   - Repeatable `-c` / `--config` layers multiple KDL files cleanly (e.g. Nix-generated `runtime.kdl` + shared `templates.kdl` + host `config.kdl`).
-  - Supports `executor systemd` (launching independent template units such as `sisyphus-sync@<instance>.service` over D-Bus so running jobs survive daemon restarts and deployments) and `executor local`.
+  - `executor systemd` launches independent template units such as `sisyphus-sync@<instance>.service` over D-Bus. Set `scheduler checkpoint="/var/lib/sisyphus/checkpoint.json"` so running jobs survive daemon restarts and deployments. The checkpoint is optional for `executor local`.
   - Public TCP listeners (`api { public listen=... }`) mount **only** `GET /sisyphus/v1/manager/summary` (and the read-only alias `GET /lug/v1/manager/summary`); all `/sisyphus/v1/admin/*` endpoints live on `api { admin ... }` (typically the `0600` Unix socket `/run/sisyphus/sisyphus.sock`).
 - **`sisyphus exec -c <file.kdl> ... (--instance <encoded> | <repo>) [--dry-run]`**: Thin in-place launcher (`execve`) executing literal `script` + `args` (no shell word-splitting or `$VAR` expansion), exporting strictly bounded `SISYPHUS_*` env vars from `sync` + `sync.env` (never leaking `serve.*` or `mirrorz.*`), and applying optional `RLIMIT_AS`.
 - **`sisyphus record --runs-dir <dir> --unit %n %i`**: Host-side `ExecStopPost=` hook writing durable completion records (`fsync` file + `rename` + `fsync` directory) so completions are recovered even across scheduler restarts.
@@ -87,8 +87,9 @@ template "ftp-rsync" extends="rsync" {
 
 Merge & placeholder rules:
 - **Order**: `defaults` → root template → child template(s) → `repo` child overrides.
-- **Placeholders**: `{name}` is built-in in template strings and `param` defaults (`{{`/`}}` escape literal braces once); `{<param>}` substitutes non-recursively; `{source}` and `{path}` expand post-merge inside `sync.args` and `sync.append-args`.
+- **Placeholders**: `{name}` is built-in in template strings and `param` defaults (`{{`/`}}` escape literal braces once); `{<param>}` substitutes non-recursively. In `sync.args` and `sync.append-args`, `{source}` and `{path}` always use the final merged sync fields, even when template parameters have the same names.
 - **Lists & maps**: `args` replaces inherited `args`; `append-args` appends per layer; `env` merges by key (`key=#null` deletes an inherited key).
+- **Retries**: `max-attempts` includes the initial scheduled attempt. Set `retry-interval="0s"` for no backoff. Manual starts and restarts do not retry.
 - **Disabling / pausing / hiding**: slashdash `/-` comments out a repo entirely; `sync enabled=#false` pauses scheduling while keeping Caddy serving; `hidden=#true` hides an entry from public summary and MirrorZ.
 
 See [`crates/sisyphus-schema/config.example.kdl`](crates/sisyphus-schema/config.example.kdl) for a complete example and [`BREAKING_CHANGE.md`](BREAKING_CHANGE.md) for the `v0.1.0` migration guide.

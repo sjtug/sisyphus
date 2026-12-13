@@ -19,10 +19,10 @@ use crate::checkpoint::{
 };
 use crate::local_runner::{LocalCompletion, LocalRunner};
 use crate::metrics::{ManagerMetricsSnapshot, SisyphusMetrics, WorkerMetricsSnapshot};
-use crate::runlog::{PendingRecord, load_pending, remove_record};
+use crate::runlog::{PendingRecord, RunRecord, load_pending, remove_record};
 use crate::systemd::{
-    Outcome, SystemdClient, UnitState, classify_outcome, repo_from_unit_name, unit_list_pattern,
-    unit_name,
+    Outcome, SystemdClient, SystemdError, UnitState, classify_outcome, repo_from_unit_name,
+    unit_list_pattern, unit_name,
 };
 
 const DEFAULT_UNSPECIFIED_INTERVAL: TimeSpan = TimeSpan::from_secs(31_536_000); // 1 year, matching Go lug
@@ -195,7 +195,50 @@ struct LiveRuntimeStats {
     tasks_current: u64,
 }
 
-/// Flat scheduling & runtime state for a single enabled `shell_script` repository.
+/// Accounting inputs shared by local exits, durable records and systemd recovery.
+struct AttemptCompletion<'a> {
+    outcome: Outcome,
+    exit_code: Option<i32>,
+    start_time: Option<DateTime<Utc>>,
+    finish_time: DateTime<Utc>,
+    duration_ns: u64,
+    invocation_id: &'a str,
+}
+
+impl<'a> AttemptCompletion<'a> {
+    fn from_record(record: &RunRecord, invocation_id: &'a str) -> Self {
+        Self {
+            outcome: classify_outcome(
+                &record.service_result,
+                &record.exit_code,
+                record.exit_status,
+                record.outcome == Outcome::Canceled,
+            ),
+            exit_code: Some(record.exit_status),
+            start_time: record.start_time,
+            finish_time: record.finish_time,
+            duration_ns: record.duration_ns,
+            invocation_id,
+        }
+    }
+
+    fn failed_start(
+        started: DateTime<Utc>,
+        exit_code: Option<i32>,
+        invocation_id: &'a str,
+    ) -> Self {
+        Self {
+            outcome: Outcome::Fail,
+            exit_code,
+            start_time: Some(started),
+            finish_time: Utc::now(),
+            duration_ns: 0,
+            invocation_id,
+        }
+    }
+}
+
+/// Flat scheduling & runtime state for a single command repository.
 #[derive(Debug, Clone)]
 struct RepoEntry {
     name: String,
@@ -300,6 +343,8 @@ impl RepoEntry {
         info!(worker = %self.name, unit = %unit.name, invocation_id = %unit.invocation_id,
             "adopted externally started systemd sync unit");
         let timeout = self.repo.as_ref().and_then(|r| r.sync.timeout);
+        self.current_attempt = 1;
+        self.cycle_start_time = Some(unit.start_time.unwrap_or(now));
         self.outstanding = Some(OutstandingLaunch::new(
             unit.start_time.unwrap_or(now),
             false,
@@ -312,6 +357,11 @@ impl RepoEntry {
 
     /// Bind live stats and the attempt budget only to the same invocation.
     fn observe_unit(&mut self, unit: &UnitState) -> bool {
+        // StartUnit acknowledges a queued job. Its first probe can still see
+        // the previous invocation, including a lingering terminal unit.
+        if !unit.is_live() || self.consumed_invocations.contains(&unit.invocation_id) {
+            return false;
+        }
         let out = self.outstanding.as_mut().expect("reserved launch");
         if let Some(expected) = &out.invocation_id
             && *expected != unit.invocation_id
@@ -324,27 +374,25 @@ impl RepoEntry {
             out.invocation_id = Some(unit.invocation_id.clone());
             dirty = true;
         }
-        if unit.is_live() {
-            self.live = LiveRuntimeStats {
-                running: unit.is_running(),
-                stopping: unit.is_stopping(),
-                start_time: unit.start_time,
-                memory_current: unit.memory_current,
-                memory_anon: unit.memory_anon,
-                memory_peak: unit.memory_peak,
-                cpu_usage_nsec: unit.cpu_usage_nsec,
-                io_read_bytes: unit.io_read_bytes,
-                io_write_bytes: unit.io_write_bytes,
-                tasks_current: unit.tasks_current,
-            };
-            if unit.is_running()
-                && out.invocation_id.is_some()
-                && (unit.start_time.is_some() || unit.active_state != "activating")
-            {
-                let previous = out.deadline;
-                out.observe_start(unit.start_time);
-                dirty |= previous != out.deadline;
-            }
+        self.live = LiveRuntimeStats {
+            running: unit.is_running(),
+            stopping: unit.is_stopping(),
+            start_time: unit.start_time,
+            memory_current: unit.memory_current,
+            memory_anon: unit.memory_anon,
+            memory_peak: unit.memory_peak,
+            cpu_usage_nsec: unit.cpu_usage_nsec,
+            io_read_bytes: unit.io_read_bytes,
+            io_write_bytes: unit.io_write_bytes,
+            tasks_current: unit.tasks_current,
+        };
+        if unit.is_running()
+            && out.invocation_id.is_some()
+            && (unit.start_time.is_some() || unit.active_state != "activating")
+        {
+            let previous = out.deadline;
+            out.observe_start(unit.start_time);
+            dirty |= previous != out.deadline;
         }
         dirty
     }
@@ -510,6 +558,7 @@ enum BackendRuntime {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LaunchOrigin {
     Manual,
+    Restart { force: bool },
     Scheduled,
 }
 
@@ -573,6 +622,9 @@ impl Manager {
         cli_overrides: CliOverrides,
         client: Arc<dyn SystemdClient>,
     ) -> Result<Arc<Self>, String> {
+        if config.scheduler.checkpoint.is_none() {
+            return Err("scheduler.checkpoint is required for the systemd backend".to_owned());
+        }
         let runs_dir = config
             .executor
             .systemd
@@ -1119,7 +1171,28 @@ impl Manager {
         name: &str,
         force: bool,
     ) -> Result<WorkerDetail, ControlError> {
-        let _ = self.stop_worker(name).await?;
+        self.stop_worker(name).await?;
+        // StopUnit only enqueues the stop. Queue the new manual attempt if the
+        // old one is still draining instead of returning AlreadyRunning.
+        let mut inner = self.inner.lock().await;
+        if let Some(out) = inner
+            .workers
+            .get(name)
+            .and_then(|entry| entry.outstanding.as_ref())
+        {
+            if out.reason().is_some() {
+                inner.pending_queue.retain(|q| q.worker != name);
+                inner.pending_queue.push_front(PendingLaunch {
+                    worker: name.to_owned(),
+                    origin: LaunchOrigin::Restart { force },
+                    attempt: 1,
+                });
+                self.refresh_snapshots_locked(&inner);
+            }
+            // If a replacement is already running, never start a third copy.
+            return Ok(build_worker_detail(&inner, name));
+        }
+        drop(inner);
         self.trigger_worker(name, force).await
     }
 
@@ -1281,12 +1354,14 @@ impl Manager {
         self.apply_completion(
             entry,
             &out,
-            comp.outcome,
-            Some(comp.exit_status),
-            Some(comp.start_time),
-            comp.finish_time,
-            comp.duration_ns,
-            &comp.invocation_id,
+            AttemptCompletion {
+                outcome: comp.outcome,
+                exit_code: Some(comp.exit_status),
+                start_time: Some(comp.start_time),
+                finish_time: comp.finish_time,
+                duration_ns: comp.duration_ns,
+                invocation_id: &comp.invocation_id,
+            },
             Utc::now(),
         );
     }
@@ -1370,6 +1445,7 @@ impl Manager {
                     .await
                     .map_err(|e| e.to_string())?
                     && state.is_running()
+                    && (!state.job_pending || state.active_state == "activating")
                     && !state.invocation_id.is_empty()
                     && Some(&state.invocation_id) == expected
                 {
@@ -1469,20 +1545,53 @@ impl Manager {
                 entry.live = LiveRuntimeStats::default();
             }
         }
-        // Any active or adopted unit should be removed from pending_queue.
+        // An external start supersedes a queued launch. A restart is the one
+        // exception: it waits for the stopped invocation's completion.
         inner.pending_queue.retain(|queued| {
-            inner
-                .workers
-                .get(&queued.worker)
-                .is_none_or(|e| e.outstanding.is_none())
+            inner.workers.get(&queued.worker).is_some_and(|entry| {
+                entry.outstanding.as_ref().is_none_or(|out| {
+                    matches!(queued.origin, LaunchOrigin::Restart { .. }) && out.reason().is_some()
+                })
+            })
         });
 
         // --- STEP 2: runlog::load_pending SECOND ---
-        let pending = load_pending(&runs_dir).map_err(|e| e.to_string())?;
-        for item in pending {
-            if self.process_pending_record(inner, &live_units, item, now)? {
-                dirty = true;
+        let mut pending = load_pending(&runs_dir).map_err(|e| e.to_string())?;
+        // A live *different* invocation proves the previous one has ended.
+        // Prefer its real record (even if a newer one sorted ahead of it).
+        // Otherwise account for the missing exit now, not after the replacement
+        // disappears. Never transfer a deadline or stop intent between IDs.
+        for (name, unit) in &live_units {
+            let Some(entry) = entry_mut(inner, name) else {
+                continue;
+            };
+            let Some(previous) = entry
+                .outstanding
+                .as_ref()
+                .and_then(|out| out.invocation_id.as_ref())
+            else {
+                continue;
+            };
+            if unit.invocation_id.is_empty()
+                || *previous == unit.invocation_id
+                || entry.consumed_invocations.contains(&unit.invocation_id)
+            {
+                continue;
             }
+            if let Some(index) = pending
+                .iter()
+                .position(|p| p.record.worker == *name && p.record.invocation_id == *previous)
+            {
+                self.process_pending_record(inner, &live_units, pending.remove(index), now)?;
+            } else {
+                warn!(worker = %name, invocation = %previous, "unit replaced without a completion record");
+                self.recover_missing_attempt(entry, None, now);
+                entry.adopt(unit, now);
+            }
+            dirty = true;
+        }
+        for item in pending {
+            dirty |= self.process_pending_record(inner, &live_units, item, now)?;
         }
 
         // --- STEP 3: Missing-record fallback & recovery for Outstanding absent from live units ---
@@ -1490,7 +1599,7 @@ impl Manager {
             .workers
             .iter()
             .chain(inner.draining.iter())
-            .filter(|(name, e)| e.outstanding.is_some() && !live_units.contains_key(*name))
+            .filter(|(_, e)| e.outstanding.is_some() && !e.live.running && !e.live.stopping)
             .map(|(name, _)| name.clone())
             .collect();
 
@@ -1506,177 +1615,96 @@ impl Manager {
                 }
             };
 
-            if let Some(ref st) = probed
-                && st.is_live()
-            {
-                if let Some(entry) = entry_mut(inner, &name) {
+            let entry = entry_mut(inner, &name).expect("candidate exists");
+            if let Some(st) = &probed {
+                if st.is_live() && !entry.consumed_invocations.contains(&st.invocation_id) {
+                    // A start between the list and this probe can be a replacement.
+                    // Re-list before resolving the old attempt, just as above.
                     dirty |= entry.observe_unit(st);
+                    if !entry.live.running && !entry.live.stopping && !st.invocation_id.is_empty() {
+                        let _ = self.wake_tx.try_send(());
+                    }
+                    continue;
                 }
-                continue;
+                // A newly enqueued start can spend longer than record_missing_grace
+                // waiting for dependencies, while the unit still looks inactive.
+                if st.job_pending {
+                    let out = entry.outstanding.as_mut().expect("candidate outstanding");
+                    dirty |= out.missing_since.take().is_some();
+                    continue;
+                }
             }
 
-            // Check whether probed unit is a still-loaded terminal unit for this launch.
-            let terminal_match = {
-                let entry = inner
-                    .workers
-                    .get(&name)
-                    .or_else(|| inner.draining.get(&name))
-                    .expect("candidate exists");
-                let out = entry.outstanding.as_ref().expect("candidate outstanding");
-                probed.as_ref().filter(|st| {
-                    st.is_terminal()
-                        && !st.invocation_id.is_empty()
-                        && !entry.consumed_invocations.contains(&st.invocation_id)
-                        && match &out.invocation_id {
-                            Some(expected_inv) => expected_inv == &st.invocation_id,
-                            None => st
-                                .exit_time
-                                .map(|t| {
-                                    t + ChronoDuration::seconds(CLOCK_SKEW_TOLERANCE_SECS)
-                                        >= out.requested_at
-                                })
-                                .unwrap_or(true),
-                        }
-                })
-            };
-
-            if let Some(st) = terminal_match {
-                // One final runlog re-check in case ExecStopPost just finished writing.
-                if let Ok(rechecked) = load_pending(&runs_dir) {
-                    let mut resolved = false;
-                    for item in rechecked {
-                        if item.record.worker == name {
-                            if self.process_pending_record(inner, &live_units, item, now)? {
-                                dirty = true;
-                            }
-                            let still_out = inner
-                                .workers
-                                .get(&name)
-                                .or_else(|| inner.draining.get(&name))
-                                .is_some_and(|e| e.outstanding.is_some());
-                            if !still_out {
-                                resolved = true;
-                                break;
-                            }
-                        }
+            let out = entry.outstanding.as_mut().expect("candidate outstanding");
+            let terminal = probed.as_ref().filter(|st| {
+                st.is_terminal()
+                    && !st.invocation_id.is_empty()
+                    && !entry.consumed_invocations.contains(&st.invocation_id)
+                    && match &out.invocation_id {
+                        Some(id) => id == &st.invocation_id,
+                        None => st.exit_time.is_some_and(|t| t >= out.requested_at),
                     }
-                    if resolved {
-                        continue;
-                    }
-                }
-
-                // Synthesize completion from still-loaded terminal unit.
-                warn!(
-                    worker = %name,
-                    unit = %st.name,
-                    invocation_id = %st.invocation_id,
-                    result = %st.result,
-                    exit_status = st.exec_main_status,
-                    "runlog record missing; recovering from still-loaded terminal systemd unit"
-                );
-                self.metrics.inc_record_missing(&name);
-
-                let entry = entry_mut(inner, &name).expect("candidate exists");
-                let out = entry.outstanding.take().expect("candidate outstanding");
-                let outcome =
-                    classify_outcome(&st.result, &st.exec_main_code, st.exec_main_status, false);
-                let finish_time = st.exit_time.unwrap_or(now);
-                let start_time = st.start_time.or(Some(out.requested_at));
-                let duration_ns = start_time
-                    .and_then(|s| (finish_time - s).num_nanoseconds())
-                    .and_then(|ns| u64::try_from(ns).ok())
-                    .unwrap_or(0);
-
-                self.apply_completion(
-                    entry,
-                    &out,
-                    outcome,
-                    Some(st.exec_main_status),
-                    start_time,
-                    finish_time,
-                    duration_ns,
-                    &st.invocation_id,
-                    now,
-                );
-                self.flush_checkpoint_locked(inner)?;
-                dirty = false;
-                continue;
-            }
-
-            // Unit is unloaded (or shows an old invocation): wait until record_missing_grace expires.
-            let grace_expired = {
-                let entry = entry_mut(inner, &name).expect("candidate exists");
-                let out = entry.outstanding.as_mut().expect("candidate outstanding");
+            });
+            if terminal.is_none() {
+                dirty |= out.missing_since.is_none();
                 let since = *out.missing_since.get_or_insert(now);
-                if (now - since) >= record_missing_grace {
-                    true
-                } else {
-                    dirty = true;
-                    false
+                if now - since < record_missing_grace {
+                    continue;
                 }
-            };
-
-            if grace_expired {
-                // One final runlog re-check before declaring the record missing.
-                if let Ok(rechecked) = load_pending(&runs_dir) {
-                    let mut resolved = false;
-                    for item in rechecked {
-                        if item.record.worker == name {
-                            if self.process_pending_record(inner, &live_units, item, now)? {
-                                dirty = true;
-                            }
-                            let still_out = inner
-                                .workers
-                                .get(&name)
-                                .or_else(|| inner.draining.get(&name))
-                                .is_some_and(|e| e.outstanding.is_some());
-                            if !still_out {
-                                resolved = true;
-                                break;
-                            }
-                        }
-                    }
-                    if resolved {
-                        continue;
-                    }
-                }
-
-                warn!(
-                    worker = %name,
-                    grace_secs = record_missing_grace.num_seconds(),
-                    "runlog record missing past grace period; releasing slot with unknown outcome"
-                );
-                self.metrics.inc_record_missing(&name);
-
-                let entry = entry_mut(inner, &name).expect("candidate exists");
-                let out = entry.outstanding.take().expect("candidate outstanding");
-                let outcome = Outcome::Unknown;
-                let duration_ns = (now - out.requested_at)
-                    .num_nanoseconds()
-                    .and_then(|ns| u64::try_from(ns).ok())
-                    .unwrap_or(0);
-                let inv_id = out.invocation_id.clone().unwrap_or_default();
-
-                self.apply_completion(
-                    entry,
-                    &out,
-                    outcome,
-                    None,
-                    Some(out.requested_at),
-                    now,
-                    duration_ns,
-                    &inv_id,
-                    now,
-                );
-                self.flush_checkpoint_locked(inner)?;
-                dirty = false;
             }
+
+            // ExecStopPost may have finished writing during the probe. Never
+            // synthesize an outcome if the final read failed or found the exit.
+            for item in load_pending(&runs_dir).map_err(|e| e.to_string())? {
+                if item.record.worker == name {
+                    dirty |= self.process_pending_record(inner, &live_units, item, now)?;
+                }
+            }
+            let entry = entry_mut(inner, &name).expect("candidate exists");
+            if entry.outstanding.is_none() || entry.live.running || entry.live.stopping {
+                continue;
+            }
+            warn!(worker = %name, terminal = terminal.is_some(), "recovering missing runlog record");
+            self.recover_missing_attempt(entry, terminal, now);
+            self.flush_checkpoint_locked(inner)?;
+            dirty = false;
         }
 
         self.enforce_deadlines_locked(inner).await?;
         dirty |= self.schedule_due_locked(inner, Utc::now()).await?;
         dirty |= self.prune_draining(inner);
         Ok(dirty)
+    }
+
+    fn recover_missing_attempt(
+        &self,
+        entry: &mut RepoEntry,
+        terminal: Option<&UnitState>,
+        now: DateTime<Utc>,
+    ) {
+        self.metrics.inc_record_missing(&entry.name);
+        let out = entry.outstanding.take().expect("missing attempt");
+        let start = terminal
+            .and_then(|st| st.start_time)
+            .unwrap_or(out.requested_at);
+        let finish = terminal.and_then(|st| st.exit_time).unwrap_or(now);
+        let completion = AttemptCompletion {
+            outcome: terminal.map_or(Outcome::Unknown, |st| {
+                classify_outcome(&st.result, &st.exec_main_code, st.exec_main_status, false)
+            }),
+            exit_code: terminal.map(|st| st.exec_main_status),
+            start_time: Some(start),
+            finish_time: finish,
+            duration_ns: (finish - start)
+                .num_nanoseconds()
+                .and_then(|ns| u64::try_from(ns).ok())
+                .unwrap_or(0),
+            invocation_id: terminal
+                .map(|st| st.invocation_id.as_str())
+                .or(out.invocation_id.as_deref())
+                .unwrap_or_default(),
+        };
+        self.apply_completion(entry, &out, completion, now);
     }
 
     /// Processes a single pending durable `RunRecord`, returning `true` if state changed.
@@ -1772,28 +1800,14 @@ impl Manager {
                 let entry = entry_mut(inner, &worker).expect("checked existence");
                 let out = entry.outstanding.take().expect("matched outstanding");
                 entry.live = LiveRuntimeStats::default();
-                let outcome = classify_outcome(
-                    &record.service_result,
-                    &record.exit_code,
-                    record.exit_status,
-                    record.outcome == Outcome::Canceled,
-                );
-                self.apply_completion(
-                    entry,
-                    &out,
-                    outcome,
-                    Some(record.exit_status),
-                    record.start_time.or(Some(out.requested_at)),
-                    record.finish_time,
-                    record.duration_ns,
-                    &consumption_id,
-                    now,
-                );
+                let mut completion = AttemptCompletion::from_record(&record, &consumption_id);
+                completion.start_time = record.start_time.or(Some(out.requested_at));
+                self.apply_completion(entry, &out, completion, now);
                 // A deployment or external restart can replace the unit before
                 // the old completion is consumed. Keep its slot, not its old
                 // timeout/stop intent, and checkpoint both changes together.
                 if let Some(unit) = live_units.get(&worker)
-                    && unit.is_running()
+                    && unit.is_live()
                     && !unit.invocation_id.is_empty()
                     && !entry.consumed_invocations.contains(&unit.invocation_id)
                 {
@@ -1808,22 +1822,11 @@ impl Manager {
                     1,
                     None,
                 );
-                let outcome = classify_outcome(
-                    &record.service_result,
-                    &record.exit_code,
-                    record.exit_status,
-                    record.outcome == Outcome::Canceled,
-                );
                 let entry = entry_mut(inner, &worker).expect("checked existence");
                 self.apply_completion(
                     entry,
                     &implicit_out,
-                    outcome,
-                    Some(record.exit_status),
-                    record.start_time,
-                    record.finish_time,
-                    record.duration_ns,
-                    &consumption_id,
+                    AttemptCompletion::from_record(&record, &consumption_id),
                     now,
                 );
             }
@@ -1834,22 +1837,30 @@ impl Manager {
 
     fn ack_record(&self, inner: &mut ManagerInner, path: &std::path::Path) -> Result<(), String> {
         self.flush_checkpoint_locked(inner)?;
-        remove_record(path).map_err(|err| err.to_string())
+        // A failed unlink is cleanup debt, not a failed commit. Retain the
+        // file for the deduplication path on the next pass; unrelated workers
+        // must still get their deadlines and scheduling decisions this pass.
+        if let Err(err) = remove_record(path) {
+            warn!(%err, "cannot unlink checkpointed runlog; will retry");
+        }
+        Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply_completion(
         &self,
         entry: &mut RepoEntry,
         out: &OutstandingLaunch,
-        outcome: Outcome,
-        exit_code: Option<i32>,
-        start_time: Option<DateTime<Utc>>,
-        finish_time: DateTime<Utc>,
-        duration_ns: u64,
-        invocation_id: &str,
+        completion: AttemptCompletion<'_>,
         now: DateTime<Utc>,
     ) {
+        let AttemptCompletion {
+            outcome,
+            exit_code,
+            start_time,
+            finish_time,
+            duration_ns,
+            invocation_id,
+        } = completion;
         let outcome = out.outcome(outcome, finish_time);
         let worker_name = entry.name.clone();
         let attempt_duration_secs = duration_ns as f64 / 1e9;
@@ -1945,11 +1956,31 @@ impl Manager {
         inner: &mut ManagerInner,
         now: DateTime<Utc>,
     ) -> Result<bool, String> {
-        if !inner.running {
-            return Ok(false);
-        }
-
         let mut dirty = false;
+        // Explicit restarts follow trigger_worker semantics, including --force.
+        // Do not block an unrelated queue entry on a still-stopping unit.
+        let ready: Vec<_> = inner
+            .pending_queue
+            .iter()
+            .filter_map(|q| match q.origin {
+                LaunchOrigin::Restart { force }
+                    if inner.workers.get(&q.worker)?.outstanding.is_none() =>
+                {
+                    Some((q.worker.clone(), force))
+                }
+                _ => None,
+            })
+            .collect();
+        for (name, force) in ready {
+            if force || active_count_locked(inner) < inner.concurrent_limit {
+                self.launch_worker_locked(inner, &name, false, 1, now)
+                    .await?;
+                dirty = true;
+            }
+        }
+        if !inner.running {
+            return Ok(dirty);
+        }
         let mut due_retries = Vec::new();
         let mut due_idle = Vec::new();
 
@@ -1991,17 +2022,13 @@ impl Manager {
         }
 
         while active_count_locked(inner) < inner.concurrent_limit {
-            let Some(queued) = inner.pending_queue.front() else {
+            let Some(queued) = inner
+                .pending_queue
+                .iter()
+                .find(|q| !matches!(q.origin, LaunchOrigin::Restart { .. }))
+            else {
                 break;
             };
-            if inner
-                .workers
-                .get(&queued.worker)
-                .is_none_or(|entry| entry.outstanding.is_some())
-            {
-                inner.pending_queue.pop_front();
-                continue;
-            }
             let name = queued.worker.clone();
             self.launch_worker_locked(
                 inner,
@@ -2050,13 +2077,7 @@ impl Manager {
         }
         // Only dequeue after durable reservation, not on a failed write or
         // a later RPC error where systemd may already have started the job.
-        if inner
-            .pending_queue
-            .front()
-            .is_some_and(|queued| queued.worker == name)
-        {
-            inner.pending_queue.pop_front();
-        }
+        inner.pending_queue.retain(|q| q.worker != name);
 
         match &inner.backend {
             BackendRuntime::Systemd {
@@ -2100,13 +2121,20 @@ impl Manager {
                             .await
                             .map_err(|err| err.to_string())?;
 
-                        // Case 1: Unit is actually live despite start_unit error -> keep Outstanding.
-                        if let Some(ref st) = probed
+                        // A timeout may mean only the reply was lost. Keep the
+                        // durable reservation until a record or probe settles it.
+                        if let Some(st) = &probed
                             && st.is_live()
+                            && let Some(entry) = inner.workers.get_mut(name)
                         {
-                            if let Some(entry) = inner.workers.get_mut(name) {
-                                entry.observe_unit(st);
+                            entry.observe_unit(st);
+                            if entry.live.running || entry.live.stopping {
+                                return Ok(());
                             }
+                        }
+                        if matches!(start_err, SystemdError::Timeout { .. })
+                            || probed.as_ref().is_some_and(|st| st.job_pending)
+                        {
                             return Ok(());
                         }
 
@@ -2151,12 +2179,7 @@ impl Manager {
                             self.apply_completion(
                                 entry,
                                 &out,
-                                Outcome::Fail,
-                                exit_code,
-                                Some(now),
-                                Utc::now(),
-                                0,
-                                &inv,
+                                AttemptCompletion::failed_start(now, exit_code, &inv),
                                 Utc::now(),
                             );
                         }
@@ -2185,12 +2208,7 @@ impl Manager {
                             self.apply_completion(
                                 entry,
                                 &out,
-                                Outcome::Fail,
-                                Some(-1),
-                                Some(now),
-                                Utc::now(),
-                                0,
-                                "",
+                                AttemptCompletion::failed_start(now, Some(-1), ""),
                                 Utc::now(),
                             );
                         }

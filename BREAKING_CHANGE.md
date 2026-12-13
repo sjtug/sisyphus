@@ -23,7 +23,8 @@ This release replaces the legacy TOML schema with a strict **KDL v2.0.0** config
 
 - Bare `sisyphus` now prints help instead of failing on a missing `-c`; use explicit `sisyphus serve -c ...`.
 - Added `sisyphus config check|show`, `sisyphus exec --dry-run`, `sisyphus ctl --timeout` (default `15s`), and `sisyphus completions <shell>`.
-- Checkpoints write-before-delete on completion, attempt deadlines and draining jobs survive scheduler restarts, D-Bus unit-event subscriptions automatically renew connections, and removed workers' Prometheus metrics are pruned on reload.
+- The systemd backend requires `scheduler.checkpoint` (or `serve --checkpoint`), even when `executor.runs-dir` is explicit. Completion records are removed only after a successful checkpoint write.
+- Systemd start and stop requests return on job acceptance, not completion. A restart can report `queued` until the old invocation exits. Attempt deadlines and draining jobs survive scheduler restarts, D-Bus subscriptions reconnect, and removed workers' metrics are pruned after draining.
 
 ---
 

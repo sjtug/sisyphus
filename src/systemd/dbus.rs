@@ -23,8 +23,7 @@ const SYSTEMD_DEST: &str = "org.freedesktop.systemd1";
 const UNIT_IFACE: &str = "org.freedesktop.systemd1.Unit";
 const SERVICE_IFACE: &str = "org.freedesktop.systemd1.Service";
 
-const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(360);
-const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(90);
+const DEFAULT_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
 type ListedUnit = (
     String,
@@ -96,11 +95,12 @@ impl DbusSystemdClient {
         }
         Ok(Self {
             conn: Arc::new(RwLock::new(conn)),
-            start_timeout: DEFAULT_START_TIMEOUT,
-            stop_timeout: DEFAULT_STOP_TIMEOUT,
+            start_timeout: DEFAULT_ENQUEUE_TIMEOUT,
+            stop_timeout: DEFAULT_ENQUEUE_TIMEOUT,
         })
     }
 
+    /// Bound the start (including best-effort reset) and stop RPCs, not job execution.
     pub fn with_timeouts(mut self, start_timeout: Duration, stop_timeout: Duration) -> Self {
         self.start_timeout = start_timeout;
         self.stop_timeout = stop_timeout;
@@ -179,6 +179,7 @@ impl DbusSystemdClient {
             load_state: get_string(&unit_props, "LoadState"),
             active_state: get_string(&unit_props, "ActiveState"),
             sub_state: get_string(&unit_props, "SubState"),
+            job_pending: job_pending(&unit_props),
             result: get_string(&service_props, "Result"),
             exec_main_code: exec_main_code_from_dbus(raw_code).to_owned(),
             exec_main_status,
@@ -199,103 +200,49 @@ impl DbusSystemdClient {
 impl SystemdClient for DbusSystemdClient {
     fn start_unit<'a>(&'a self, unit: &'a str) -> BoxFuture<'a, Result<(), SystemdError>> {
         Box::pin(async move {
-            let conn = self.connection();
-            let manager = Self::manager(&conn).await?;
+            tokio::time::timeout(self.start_timeout, async {
+                let conn = self.connection();
+                let manager = Self::manager(&conn).await?;
 
-            // Best-effort reset of prior failed state so systemd starts cleanly.
-            if let Err(err) = manager.reset_failed_unit(unit).await
-                && !is_ignorable_reset_error(&err)
-            {
-                debug!(unit, error = %err, "best-effort ResetFailedUnit returned error");
-            }
-
-            // Subscribe to JobRemoved BEFORE calling StartUnit to avoid missing fast jobs.
-            let mut removed = manager
-                .receive_job_removed()
-                .await
-                .map_err(|e| SystemdError::Dbus(format!("receive_job_removed: {e}")))?;
-
-            let job_path = manager
-                .start_unit(unit, "replace")
-                .await
-                .map_err(|e| SystemdError::Dbus(format!("StartUnit({unit}): {e}")))?;
-
-            let wait_res = tokio::time::timeout(self.start_timeout, async {
-                while let Some(sig) = removed.next().await {
-                    let Ok(args) = sig.args() else {
-                        continue;
-                    };
-                    if args.job.as_str() == job_path.as_str() {
-                        return Ok(args.result.clone());
-                    }
+                // Best-effort reset of prior failed state so systemd starts cleanly.
+                if let Err(err) = manager.reset_failed_unit(unit).await
+                    && !is_ignorable_reset_error(&err)
+                {
+                    debug!(unit, error = %err, "best-effort ResetFailedUnit returned error");
                 }
-                Err(SystemdError::Dbus(
-                    "JobRemoved stream closed while awaiting StartUnit".to_owned(),
-                ))
-            })
-            .await;
 
-            match wait_res {
-                Ok(Ok(result)) if result == "done" => Ok(()),
-                Ok(Ok(result)) => Err(SystemdError::JobFailed {
-                    unit: unit.to_owned(),
-                    result,
-                }),
-                Ok(Err(err)) => Err(err),
-                Err(_) => Err(SystemdError::Timeout {
-                    unit: unit.to_owned(),
-                    action: "start",
-                }),
-            }
+                // JobRemoved wakes the supervisor via subscribe(); never wait for it
+                // here while the caller holds the manager lock.
+                manager
+                    .start_unit(unit, "replace")
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| SystemdError::Dbus(format!("StartUnit({unit}): {e}")))
+            })
+            .await
+            .map_err(|_| SystemdError::Timeout {
+                unit: unit.to_owned(),
+                action: "start",
+            })?
         })
     }
 
     fn stop_unit<'a>(&'a self, unit: &'a str) -> BoxFuture<'a, Result<(), SystemdError>> {
         Box::pin(async move {
-            let conn = self.connection();
-            let manager = Self::manager(&conn).await?;
-
-            // Subscribe to JobRemoved BEFORE calling StopUnit.
-            let mut removed = manager
-                .receive_job_removed()
-                .await
-                .map_err(|e| SystemdError::Dbus(format!("receive_job_removed: {e}")))?;
-
-            let job_path = match manager.stop_unit(unit, "replace").await {
-                Ok(path) => path,
-                Err(err) if is_no_such_unit(&err) => return Ok(()),
-                Err(err) => {
-                    return Err(SystemdError::Dbus(format!("StopUnit({unit}): {err}")));
+            tokio::time::timeout(self.stop_timeout, async {
+                let conn = self.connection();
+                let manager = Self::manager(&conn).await?;
+                match manager.stop_unit(unit, "replace").await {
+                    Ok(_) => Ok(()),
+                    Err(err) if is_no_such_unit(&err) => Ok(()),
+                    Err(err) => Err(SystemdError::Dbus(format!("StopUnit({unit}): {err}"))),
                 }
-            };
-
-            let wait_res = tokio::time::timeout(self.stop_timeout, async {
-                while let Some(sig) = removed.next().await {
-                    let Ok(args) = sig.args() else {
-                        continue;
-                    };
-                    if args.job.as_str() == job_path.as_str() {
-                        return Ok(args.result.clone());
-                    }
-                }
-                Err(SystemdError::Dbus(
-                    "JobRemoved stream closed while awaiting StopUnit".to_owned(),
-                ))
             })
-            .await;
-
-            match wait_res {
-                Ok(Ok(result)) if result == "done" => Ok(()),
-                Ok(Ok(result)) => Err(SystemdError::JobFailed {
-                    unit: unit.to_owned(),
-                    result,
-                }),
-                Ok(Err(err)) => Err(err),
-                Err(_) => Err(SystemdError::Timeout {
-                    unit: unit.to_owned(),
-                    action: "stop",
-                }),
-            }
+            .await
+            .map_err(|_| SystemdError::Timeout {
+                unit: unit.to_owned(),
+                action: "stop",
+            })?
         })
     }
 
@@ -467,6 +414,14 @@ fn is_ignorable_reset_error(err: &zbus::Error) -> bool {
         || msg.contains("not failed")
 }
 
+fn job_pending(map: &HashMap<String, OwnedValue>) -> bool {
+    // Unit.Job is (uo): ID zero means no job, regardless of the object path.
+    let Some(Value::Structure(job)) = map.get("Job").map(|v| &**v) else {
+        return false;
+    };
+    matches!(job.fields(), [Value::U32(id), Value::ObjectPath(_)] if *id != 0)
+}
+
 fn get_string(map: &HashMap<String, OwnedValue>, key: &str) -> String {
     map.get(key)
         .and_then(|v| <&str>::try_from(v).ok())
@@ -513,4 +468,116 @@ fn usec_to_datetime(usec: u64) -> Option<DateTime<Utc>> {
     let secs = i64::try_from(usec / 1_000_000).ok()?;
     let nanos = u32::try_from((usec % 1_000_000) * 1_000).ok()?;
     DateTime::from_timestamp(secs, nanos)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UnixStream;
+    use zbus::connection::Builder;
+    use zbus::zvariant::ObjectPath;
+
+    const JOB_PATH: &str = "/org/freedesktop/systemd1/job/42";
+
+    #[test]
+    fn pending_job_uses_unit_job_id() {
+        let mut props = HashMap::new();
+        assert!(!job_pending(&props));
+        for id in [0u32, 42] {
+            let path = ObjectPath::from_static_str(JOB_PATH).unwrap();
+            let job = OwnedValue::try_from(Value::from((id, path))).unwrap();
+            props.insert("Job".to_owned(), job);
+            assert_eq!(job_pending(&props), id != 0);
+        }
+    }
+
+    // A private socket pair exercises the real proxy without a bus or systemd.
+    const GUID: &str = "0123456789abcdef0123456789abcdef";
+    const UNIT: &str = "example.service";
+
+    async fn client_pair() -> (DbusSystemdClient, UnixStream) {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let conn = Builder::authenticated_socket(socket, GUID)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let client = DbusSystemdClient {
+            conn: Arc::new(RwLock::new(conn)),
+            start_timeout: DEFAULT_ENQUEUE_TIMEOUT,
+            stop_timeout: DEFAULT_ENQUEUE_TIMEOUT,
+        };
+        (client, peer)
+    }
+
+    #[tokio::test]
+    async fn start_and_stop_accept_job_paths_without_job_removed() {
+        let (client, peer) = client_pair().await;
+        let server = Builder::authenticated_socket(peer, GUID)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let mut calls = zbus::MessageStream::from(&server);
+        let serve = async {
+            let path = ObjectPath::from_static_str(JOB_PATH).unwrap();
+            while let Some(call) = calls.next().await {
+                let call = call.unwrap();
+                let header = call.header();
+                let method = header.member().unwrap().as_str();
+                if method == "ResetFailedUnit" {
+                    server.reply(&header, &()).await.unwrap();
+                    continue;
+                }
+                assert!(matches!(method, "StartUnit" | "StopUnit"));
+                let body = call.body();
+                let (unit, mode): (&str, &str) = body.deserialize().unwrap();
+                assert_eq!(mode, "replace");
+                if unit == UNIT {
+                    server.reply(&header, &path).await.unwrap();
+                } else {
+                    let error = match unit {
+                        "missing.service" => "org.freedesktop.systemd1.NoSuchUnit",
+                        "denied.service" => "org.freedesktop.DBus.Error.AccessDenied",
+                        _ => panic!("unexpected unit: {unit}"),
+                    };
+                    server.reply_error(&header, error, &unit).await.unwrap();
+                }
+            }
+        };
+        let exercise = async {
+            client.start_unit(UNIT).await.unwrap();
+            client.stop_unit(UNIT).await.unwrap();
+            client.stop_unit("missing.service").await.unwrap();
+            assert!(matches!(client.start_unit("missing.service").await,
+                Err(SystemdError::Dbus(err)) if err.contains("StartUnit") && err.contains("NoSuchUnit")));
+            assert!(matches!(client.stop_unit("denied.service").await,
+                Err(SystemdError::Dbus(err)) if err.contains("StopUnit") && err.contains("AccessDenied")));
+        };
+        tokio::select! {
+            () = serve => panic!("unexpected end of D-Bus requests"),
+            () = exercise => (),
+        }
+    }
+
+    #[tokio::test]
+    async fn enqueue_timeouts_cover_unanswered_rpcs_including_reset() {
+        let (client, _silent_peer) = client_pair().await;
+        let client = client.with_timeouts(Duration::from_millis(10), Duration::from_millis(10));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert!(matches!(
+                client.start_unit(UNIT).await,
+                Err(SystemdError::Timeout {
+                    action: "start",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                client.stop_unit(UNIT).await,
+                Err(SystemdError::Timeout { action: "stop", .. })
+            ));
+        })
+        .await
+        .unwrap();
+    }
 }
