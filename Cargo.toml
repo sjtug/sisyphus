@@ -1,6 +1,7 @@
 [workspace]
 members = [
     ".",
+    "crates/sisyphus-lsp",
     "crates/sisyphus-schema",
     "crates/sisyphus-schema-python",
 ]

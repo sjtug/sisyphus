@@ -884,6 +884,18 @@ fn is_valid_param_name(name: &str) -> bool {
     bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// Per-file singleton-node tracking used by [`parse_kdl_into`] and the
+/// resilient inspector.
+#[derive(Debug, Default)]
+pub(crate) struct FileSeenFlags {
+    pub log_level: bool,
+    pub scheduler: bool,
+    pub metrics: bool,
+    pub api: bool,
+    pub executor: bool,
+    pub defaults: bool,
+}
+
 /// Parses a single KDL v2.0.0 configuration document and merges it into `acc`
 /// following Sisyphus v0.1.0 typed multi-file layering rules.
 pub(crate) fn parse_kdl_into(
@@ -895,546 +907,550 @@ pub(crate) fn parse_kdl_into(
         source_name: source_name.to_owned(),
         message: err.to_string(),
     })?;
-    let ctx = ParseCtx { source_name, input };
-
-    let mut seen_log_level = false;
-    let mut seen_scheduler = false;
-    let mut seen_metrics = false;
-    let mut seen_api = false;
-    let mut seen_executor = false;
-    let mut seen_defaults = false;
+    let mut seen = FileSeenFlags::default();
 
     for node in doc.nodes() {
-        match node.name().value() {
-            "log-level" => {
-                if seen_log_level {
-                    return Err(ctx.err(
-                        node.span().offset(),
-                        "duplicate `log-level` node in the same file",
-                    ));
-                }
-                seen_log_level = true;
-                ctx.reject_node_ty(node)?;
-                ctx.reject_children(node)?;
-                let (args, props) = ctx.split_entries(node)?;
-                if let Some((k, entry)) = props.first() {
-                    return Err(ctx.err(
-                        entry.span().offset(),
-                        format!("unexpected property `{k}` on `log-level`"),
-                    ));
-                }
-                if args.len() != 1 {
-                    return Err(ctx.err(
-                        node.span().offset(),
-                        "`log-level` requires exactly one positional level argument",
-                    ));
-                }
-                acc.log_level = Some(parse_log_level(&ctx, args[0])?);
+        parse_top_level_node(source_name, input, node, &mut seen, acc)?;
+    }
+
+    Ok(())
+}
+
+/// Parses and merges one top-level KDL node into `acc`.
+pub(crate) fn parse_top_level_node(
+    source_name: &str,
+    input: &str,
+    node: &KdlNode,
+    seen: &mut FileSeenFlags,
+    acc: &mut RawConfig,
+) -> Result<(), ConfigError> {
+    let ctx = ParseCtx { source_name, input };
+
+    match node.name().value() {
+        "log-level" => {
+            if seen.log_level {
+                return Err(ctx.err(
+                    node.span().offset(),
+                    "duplicate `log-level` node in the same file",
+                ));
             }
-            "scheduler" => {
-                if seen_scheduler {
-                    return Err(ctx.err(
-                        node.span().offset(),
-                        "duplicate `scheduler` node in the same file",
-                    ));
-                }
-                seen_scheduler = true;
-                ctx.reject_node_ty(node)?;
-                ctx.reject_children(node)?;
-                let (args, props) = ctx.split_entries(node)?;
-                if let Some(arg) = args.first() {
-                    return Err(ctx.err(
-                        arg.span().offset(),
-                        "unexpected positional argument on `scheduler`",
-                    ));
-                }
-                for (k, entry) in props {
-                    match k {
-                        "poll-interval" => {
-                            acc.scheduler.poll_interval =
-                                Some(ctx.as_time_span(entry, "scheduler.poll-interval")?);
-                        }
-                        "concurrent-limit" => {
-                            acc.scheduler.concurrent_limit =
-                                Some(ctx.as_usize(entry, "scheduler.concurrent-limit")?);
-                        }
-                        "checkpoint" => {
-                            acc.scheduler.checkpoint = Some(
-                                match ctx.as_nullable_string(entry, "scheduler.checkpoint")? {
-                                    Patch::Set(s) => Patch::Set(PathBuf::from(s)),
-                                    Patch::Clear => Patch::Clear,
-                                },
-                            );
-                        }
-                        other => {
-                            return Err(ctx.err(
-                                entry.span().offset(),
-                                format!("unknown property `{other}` on `scheduler`"),
-                            ));
-                        }
+            seen.log_level = true;
+            ctx.reject_node_ty(node)?;
+            ctx.reject_children(node)?;
+            let (args, props) = ctx.split_entries(node)?;
+            if let Some((k, entry)) = props.first() {
+                return Err(ctx.err(
+                    entry.span().offset(),
+                    format!("unexpected property `{k}` on `log-level`"),
+                ));
+            }
+            if args.len() != 1 {
+                return Err(ctx.err(
+                    node.span().offset(),
+                    "`log-level` requires exactly one positional level argument",
+                ));
+            }
+            acc.log_level = Some(parse_log_level(&ctx, args[0])?);
+        }
+        "scheduler" => {
+            if seen.scheduler {
+                return Err(ctx.err(
+                    node.span().offset(),
+                    "duplicate `scheduler` node in the same file",
+                ));
+            }
+            seen.scheduler = true;
+            ctx.reject_node_ty(node)?;
+            ctx.reject_children(node)?;
+            let (args, props) = ctx.split_entries(node)?;
+            if let Some(arg) = args.first() {
+                return Err(ctx.err(
+                    arg.span().offset(),
+                    "unexpected positional argument on `scheduler`",
+                ));
+            }
+            for (k, entry) in props {
+                match k {
+                    "poll-interval" => {
+                        acc.scheduler.poll_interval =
+                            Some(ctx.as_time_span(entry, "scheduler.poll-interval")?);
+                    }
+                    "concurrent-limit" => {
+                        acc.scheduler.concurrent_limit =
+                            Some(ctx.as_usize(entry, "scheduler.concurrent-limit")?);
+                    }
+                    "checkpoint" => {
+                        acc.scheduler.checkpoint = Some(
+                            match ctx.as_nullable_string(entry, "scheduler.checkpoint")? {
+                                Patch::Set(s) => Patch::Set(PathBuf::from(s)),
+                                Patch::Clear => Patch::Clear,
+                            },
+                        );
+                    }
+                    other => {
+                        return Err(ctx.err(
+                            entry.span().offset(),
+                            format!("unknown property `{other}` on `scheduler`"),
+                        ));
                     }
                 }
             }
-            "metrics" => {
-                if seen_metrics {
-                    return Err(ctx.err(
-                        node.span().offset(),
-                        "duplicate `metrics` node in the same file",
-                    ));
-                }
-                seen_metrics = true;
-                let (listen, _) = parse_listen_container(&ctx, node, "metrics", false)?;
-                if listen.is_some() {
-                    acc.metrics.listen = listen;
-                }
+        }
+        "metrics" => {
+            if seen.metrics {
+                return Err(ctx.err(
+                    node.span().offset(),
+                    "duplicate `metrics` node in the same file",
+                ));
             }
-            "api" => {
-                if seen_api {
-                    return Err(ctx.err(
-                        node.span().offset(),
-                        "duplicate `api` node in the same file",
-                    ));
-                }
-                seen_api = true;
-                ctx.reject_node_ty(node)?;
-                let (args, props) = ctx.split_entries(node)?;
-                if let Some(arg) = args.first() {
-                    return Err(ctx.err(
-                        arg.span().offset(),
-                        "unexpected positional argument on `api`",
-                    ));
-                }
-                if let Some((k, entry)) = props.first() {
-                    return Err(ctx.err(
-                        entry.span().offset(),
-                        format!("unexpected property `{k}` on `api`"),
-                    ));
-                }
-                if let Some(children) = node.children() {
-                    let mut seen_public = false;
-                    let mut seen_admin = false;
-                    for child in children.nodes() {
-                        match child.name().value() {
-                            "public" => {
-                                if seen_public {
-                                    return Err(ctx.err(
-                                        child.span().offset(),
-                                        "duplicate `public` node inside `api`",
-                                    ));
-                                }
-                                seen_public = true;
-                                let (listen, _) =
-                                    parse_listen_container(&ctx, child, "api.public", false)?;
-                                if listen.is_some() {
-                                    acc.api.public.listen = listen;
-                                }
-                            }
-                            "admin" => {
-                                if seen_admin {
-                                    return Err(ctx.err(
-                                        child.span().offset(),
-                                        "duplicate `admin` node inside `api`",
-                                    ));
-                                }
-                                seen_admin = true;
-                                let (listen, unix_socket) =
-                                    parse_listen_container(&ctx, child, "api.admin", true)?;
-                                if listen.is_some() {
-                                    acc.api.admin.listen = listen;
-                                }
-                                if unix_socket.is_some() {
-                                    acc.api.admin.unix_socket = unix_socket;
-                                }
-                            }
-                            other => {
+            seen.metrics = true;
+            let (listen, _) = parse_listen_container(&ctx, node, "metrics", false)?;
+            if listen.is_some() {
+                acc.metrics.listen = listen;
+            }
+        }
+        "api" => {
+            if seen.api {
+                return Err(ctx.err(
+                    node.span().offset(),
+                    "duplicate `api` node in the same file",
+                ));
+            }
+            seen.api = true;
+            ctx.reject_node_ty(node)?;
+            let (args, props) = ctx.split_entries(node)?;
+            if let Some(arg) = args.first() {
+                return Err(ctx.err(
+                    arg.span().offset(),
+                    "unexpected positional argument on `api`",
+                ));
+            }
+            if let Some((k, entry)) = props.first() {
+                return Err(ctx.err(
+                    entry.span().offset(),
+                    format!("unexpected property `{k}` on `api`"),
+                ));
+            }
+            if let Some(children) = node.children() {
+                let mut seen_public = false;
+                let mut seen_admin = false;
+                for child in children.nodes() {
+                    match child.name().value() {
+                        "public" => {
+                            if seen_public {
                                 return Err(ctx.err(
+                                    child.span().offset(),
+                                    "duplicate `public` node inside `api`",
+                                ));
+                            }
+                            seen_public = true;
+                            let (listen, _) =
+                                parse_listen_container(&ctx, child, "api.public", false)?;
+                            if listen.is_some() {
+                                acc.api.public.listen = listen;
+                            }
+                        }
+                        "admin" => {
+                            if seen_admin {
+                                return Err(ctx.err(
+                                    child.span().offset(),
+                                    "duplicate `admin` node inside `api`",
+                                ));
+                            }
+                            seen_admin = true;
+                            let (listen, unix_socket) =
+                                parse_listen_container(&ctx, child, "api.admin", true)?;
+                            if listen.is_some() {
+                                acc.api.admin.listen = listen;
+                            }
+                            if unix_socket.is_some() {
+                                acc.api.admin.unix_socket = unix_socket;
+                            }
+                        }
+                        other => {
+                            return Err(ctx.err(
                                     child.span().offset(),
                                     format!(
                                         "unknown child node `{other}` in `api` (expected `public` or `admin`)"
                                     ),
                                 ));
-                            }
                         }
                     }
                 }
             }
-            "executor" => {
-                if seen_executor {
-                    return Err(ctx.err(
-                        node.span().offset(),
-                        "duplicate `executor` node in the same file",
-                    ));
-                }
-                seen_executor = true;
-                ctx.reject_node_ty(node)?;
-                ctx.reject_children(node)?;
-                let (args, props) = ctx.split_entries(node)?;
-                if args.len() > 1 {
-                    return Err(ctx.err(
+        }
+        "executor" => {
+            if seen.executor {
+                return Err(ctx.err(
+                    node.span().offset(),
+                    "duplicate `executor` node in the same file",
+                ));
+            }
+            seen.executor = true;
+            ctx.reject_node_ty(node)?;
+            ctx.reject_children(node)?;
+            let (args, props) = ctx.split_entries(node)?;
+            if args.len() > 1 {
+                return Err(ctx.err(
                         args[1].span().offset(),
                         "`executor` accepts at most one positional backend argument (`local` or `systemd`)",
                     ));
-                }
-                if let Some(arg) = args.first() {
-                    acc.executor.backend = Some(parse_backend(&ctx, arg)?);
-                }
-                for (k, entry) in props {
-                    match k {
-                        "unit-template" => {
-                            acc.executor.systemd.unit_template =
-                                Some(ctx.as_str(entry, "executor.unit-template")?.to_owned());
-                        }
-                        "slice" => {
-                            acc.executor.systemd.slice =
-                                Some(ctx.as_str(entry, "executor.slice")?.to_owned());
-                        }
-                        "runs-dir" => {
-                            acc.executor.systemd.runs_dir =
-                                Some(match ctx.as_nullable_string(entry, "executor.runs-dir")? {
-                                    Patch::Set(s) => Patch::Set(PathBuf::from(s)),
-                                    Patch::Clear => Patch::Clear,
-                                });
-                        }
-                        "stop-on-exit" => {
-                            acc.executor.systemd.stop_on_exit =
-                                Some(ctx.as_bool(entry, "executor.stop-on-exit")?);
-                        }
-                        "record-missing-grace" => {
-                            acc.executor.systemd.record_missing_grace =
-                                Some(ctx.as_time_span(entry, "executor.record-missing-grace")?);
-                        }
-                        other => {
-                            return Err(ctx.err(
-                                entry.span().offset(),
-                                format!("unknown property `{other}` on `executor`"),
-                            ));
-                        }
+            }
+            if let Some(arg) = args.first() {
+                acc.executor.backend = Some(parse_backend(&ctx, arg)?);
+            }
+            for (k, entry) in props {
+                match k {
+                    "unit-template" => {
+                        acc.executor.systemd.unit_template =
+                            Some(ctx.as_str(entry, "executor.unit-template")?.to_owned());
+                    }
+                    "slice" => {
+                        acc.executor.systemd.slice =
+                            Some(ctx.as_str(entry, "executor.slice")?.to_owned());
+                    }
+                    "runs-dir" => {
+                        acc.executor.systemd.runs_dir =
+                            Some(match ctx.as_nullable_string(entry, "executor.runs-dir")? {
+                                Patch::Set(s) => Patch::Set(PathBuf::from(s)),
+                                Patch::Clear => Patch::Clear,
+                            });
+                    }
+                    "stop-on-exit" => {
+                        acc.executor.systemd.stop_on_exit =
+                            Some(ctx.as_bool(entry, "executor.stop-on-exit")?);
+                    }
+                    "record-missing-grace" => {
+                        acc.executor.systemd.record_missing_grace =
+                            Some(ctx.as_time_span(entry, "executor.record-missing-grace")?);
+                    }
+                    other => {
+                        return Err(ctx.err(
+                            entry.span().offset(),
+                            format!("unknown property `{other}` on `executor`"),
+                        ));
                     }
                 }
             }
-            "defaults" => {
-                if seen_defaults {
-                    return Err(ctx.err(
-                        node.span().offset(),
-                        "duplicate `defaults` node in the same file",
-                    ));
-                }
-                seen_defaults = true;
-                ctx.reject_node_ty(node)?;
-                let (args, props) = ctx.split_entries(node)?;
-                if let Some(arg) = args.first() {
-                    return Err(ctx.err(
-                        arg.span().offset(),
-                        "unexpected positional argument on `defaults`",
-                    ));
-                }
-                if let Some((k, entry)) = props.first() {
-                    return Err(ctx.err(
-                        entry.span().offset(),
-                        format!("unexpected property `{k}` on `defaults`"),
-                    ));
-                }
-                if let Some(children) = node.children() {
-                    let mut seen_sync = false;
-                    let mut seen_serve = false;
-                    let mut seen_mirrorz = false;
-                    for child in children.nodes() {
-                        match child.name().value() {
-                            "sync" => {
-                                if seen_sync {
-                                    return Err(ctx.err(
-                                        child.span().offset(),
-                                        "duplicate `sync` node in `defaults`",
-                                    ));
-                                }
-                                seen_sync = true;
-                                let layer = parse_sync_layer(&ctx, child)?;
-                                if layer.external {
-                                    return Err(ctx.err(
-                                        child.span().offset(),
-                                        "`sync external` is not allowed in `defaults`",
-                                    ));
-                                }
-                                acc.defaults.sync.merge_from(layer);
-                            }
-                            "serve" => {
-                                if seen_serve {
-                                    return Err(ctx.err(
-                                        child.span().offset(),
-                                        "duplicate `serve` node in `defaults`",
-                                    ));
-                                }
-                                seen_serve = true;
-                                acc.defaults
-                                    .serve
-                                    .merge_from(parse_serve_layer(&ctx, child)?);
-                            }
-                            "mirrorz" => {
-                                if seen_mirrorz {
-                                    return Err(ctx.err(
-                                        child.span().offset(),
-                                        "duplicate `mirrorz` node in `defaults`",
-                                    ));
-                                }
-                                seen_mirrorz = true;
-                                acc.defaults
-                                    .mirrorz
-                                    .merge_from(parse_mirrorz_layer(&ctx, child)?);
-                            }
-                            other => {
+        }
+        "defaults" => {
+            if seen.defaults {
+                return Err(ctx.err(
+                    node.span().offset(),
+                    "duplicate `defaults` node in the same file",
+                ));
+            }
+            seen.defaults = true;
+            ctx.reject_node_ty(node)?;
+            let (args, props) = ctx.split_entries(node)?;
+            if let Some(arg) = args.first() {
+                return Err(ctx.err(
+                    arg.span().offset(),
+                    "unexpected positional argument on `defaults`",
+                ));
+            }
+            if let Some((k, entry)) = props.first() {
+                return Err(ctx.err(
+                    entry.span().offset(),
+                    format!("unexpected property `{k}` on `defaults`"),
+                ));
+            }
+            if let Some(children) = node.children() {
+                let mut seen_sync = false;
+                let mut seen_serve = false;
+                let mut seen_mirrorz = false;
+                for child in children.nodes() {
+                    match child.name().value() {
+                        "sync" => {
+                            if seen_sync {
                                 return Err(ctx.err(
+                                    child.span().offset(),
+                                    "duplicate `sync` node in `defaults`",
+                                ));
+                            }
+                            seen_sync = true;
+                            let layer = parse_sync_layer(&ctx, child)?;
+                            if layer.external {
+                                return Err(ctx.err(
+                                    child.span().offset(),
+                                    "`sync external` is not allowed in `defaults`",
+                                ));
+                            }
+                            acc.defaults.sync.merge_from(layer);
+                        }
+                        "serve" => {
+                            if seen_serve {
+                                return Err(ctx.err(
+                                    child.span().offset(),
+                                    "duplicate `serve` node in `defaults`",
+                                ));
+                            }
+                            seen_serve = true;
+                            acc.defaults
+                                .serve
+                                .merge_from(parse_serve_layer(&ctx, child)?);
+                        }
+                        "mirrorz" => {
+                            if seen_mirrorz {
+                                return Err(ctx.err(
+                                    child.span().offset(),
+                                    "duplicate `mirrorz` node in `defaults`",
+                                ));
+                            }
+                            seen_mirrorz = true;
+                            acc.defaults
+                                .mirrorz
+                                .merge_from(parse_mirrorz_layer(&ctx, child)?);
+                        }
+                        other => {
+                            return Err(ctx.err(
                                     child.span().offset(),
                                     format!(
                                         "unknown child node `{other}` in `defaults` (expected `sync`, `serve`, or `mirrorz`)"
                                     ),
                                 ));
-                            }
                         }
                     }
                 }
             }
-            "template" => {
-                ctx.reject_node_ty(node)?;
-                let (args, props) = ctx.split_entries(node)?;
-                if args.len() != 1 {
-                    return Err(ctx.err(
-                        node.span().offset(),
-                        "`template` requires exactly one positional template name argument",
-                    ));
-                }
-                let tpl_name = ctx.as_str(args[0], "template name")?.to_owned();
-                if tpl_name.trim().is_empty() {
-                    return Err(ctx.err(args[0].span().offset(), "template name must not be empty"));
-                }
-                if acc.templates.contains_key(&tpl_name) {
-                    return Err(ctx.err(
-                        node.span().offset(),
-                        format!("duplicate template definition {tpl_name:?}"),
-                    ));
-                }
+        }
+        "template" => {
+            ctx.reject_node_ty(node)?;
+            let (args, props) = ctx.split_entries(node)?;
+            if args.len() != 1 {
+                return Err(ctx.err(
+                    node.span().offset(),
+                    "`template` requires exactly one positional template name argument",
+                ));
+            }
+            let tpl_name = ctx.as_str(args[0], "template name")?.to_owned();
+            if tpl_name.trim().is_empty() {
+                return Err(ctx.err(args[0].span().offset(), "template name must not be empty"));
+            }
+            if acc.templates.contains_key(&tpl_name) {
+                return Err(ctx.err(
+                    node.span().offset(),
+                    format!("duplicate template definition {tpl_name:?}"),
+                ));
+            }
 
-                let mut tpl = RawTemplateConfig::default();
-                for (k, entry) in props {
-                    match k {
-                        "extends" => {
-                            tpl.extends = Some(ctx.as_str(entry, "template.extends")?.to_owned());
-                        }
-                        other => {
-                            return Err(ctx.err(
-                                entry.span().offset(),
-                                format!("unknown property `{other}` on `template`"),
-                            ));
-                        }
+            let mut tpl = RawTemplateConfig::default();
+            for (k, entry) in props {
+                match k {
+                    "extends" => {
+                        tpl.extends = Some(ctx.as_str(entry, "template.extends")?.to_owned());
+                    }
+                    other => {
+                        return Err(ctx.err(
+                            entry.span().offset(),
+                            format!("unknown property `{other}` on `template`"),
+                        ));
                     }
                 }
+            }
 
-                if let Some(children) = node.children() {
-                    let mut seen_sync = false;
-                    let mut seen_serve = false;
-                    let mut seen_mirrorz = false;
-                    for child in children.nodes() {
-                        match child.name().value() {
-                            "param" => {
-                                ctx.reject_node_ty(child)?;
-                                ctx.reject_children(child)?;
-                                let (pargs, pprops) = ctx.split_entries(child)?;
-                                if pargs.len() != 1 {
-                                    return Err(ctx.err(
-                                        child.span().offset(),
-                                        "`param` requires exactly one positional parameter name",
-                                    ));
-                                }
-                                let pname = ctx.as_str(pargs[0], "param name")?.to_owned();
-                                if pname == "name" || pname == "hidden" {
-                                    return Err(ctx.err(
+            if let Some(children) = node.children() {
+                let mut seen_sync = false;
+                let mut seen_serve = false;
+                let mut seen_mirrorz = false;
+                for child in children.nodes() {
+                    match child.name().value() {
+                        "param" => {
+                            ctx.reject_node_ty(child)?;
+                            ctx.reject_children(child)?;
+                            let (pargs, pprops) = ctx.split_entries(child)?;
+                            if pargs.len() != 1 {
+                                return Err(ctx.err(
+                                    child.span().offset(),
+                                    "`param` requires exactly one positional parameter name",
+                                ));
+                            }
+                            let pname = ctx.as_str(pargs[0], "param name")?.to_owned();
+                            if pname == "name" || pname == "hidden" {
+                                return Err(ctx.err(
                                         pargs[0].span().offset(),
                                         format!(
                                             "param name {pname:?} is reserved and cannot be declared on template {tpl_name:?}"
                                         ),
                                     ));
-                                }
-                                if !is_valid_param_name(&pname) {
-                                    return Err(ctx.err(
+                            }
+                            if !is_valid_param_name(&pname) {
+                                return Err(ctx.err(
                                         pargs[0].span().offset(),
                                         format!(
                                             "invalid param name {pname:?} on template {tpl_name:?} (must match ^[A-Za-z_][A-Za-z0-9_-]*$)"
                                         ),
                                     ));
-                                }
-                                if tpl.params.contains_key(&pname) {
-                                    return Err(ctx.err(
-                                        child.span().offset(),
-                                        format!(
-                                            "duplicate param {pname:?} on template {tpl_name:?}"
-                                        ),
-                                    ));
-                                }
-                                let mut default_val = None;
-                                for (pk, pentry) in pprops {
-                                    match pk {
-                                        "default" => {
-                                            default_val = Some(ctx.as_string_or_int(
-                                                pentry,
-                                                &format!(
-                                                    "template {tpl_name:?} param {pname:?} default"
-                                                ),
-                                            )?);
-                                        }
-                                        other => {
-                                            return Err(ctx.err(
-                                                pentry.span().offset(),
-                                                format!("unknown property `{other}` on `param`"),
-                                            ));
-                                        }
+                            }
+                            if tpl.params.contains_key(&pname) {
+                                return Err(ctx.err(
+                                    child.span().offset(),
+                                    format!("duplicate param {pname:?} on template {tpl_name:?}"),
+                                ));
+                            }
+                            let mut default_val = None;
+                            for (pk, pentry) in pprops {
+                                match pk {
+                                    "default" => {
+                                        default_val = Some(ctx.as_string_or_int(
+                                            pentry,
+                                            &format!(
+                                                "template {tpl_name:?} param {pname:?} default"
+                                            ),
+                                        )?);
+                                    }
+                                    other => {
+                                        return Err(ctx.err(
+                                            pentry.span().offset(),
+                                            format!("unknown property `{other}` on `param`"),
+                                        ));
                                     }
                                 }
-                                tpl.params.insert(pname, default_val);
                             }
-                            "sync" => {
-                                if seen_sync {
-                                    return Err(ctx.err(
-                                        child.span().offset(),
-                                        format!("duplicate `sync` node in template {tpl_name:?}"),
-                                    ));
-                                }
-                                seen_sync = true;
-                                tpl.sync = parse_sync_layer(&ctx, child)?;
-                            }
-                            "serve" => {
-                                if seen_serve {
-                                    return Err(ctx.err(
-                                        child.span().offset(),
-                                        format!("duplicate `serve` node in template {tpl_name:?}"),
-                                    ));
-                                }
-                                seen_serve = true;
-                                tpl.serve = parse_serve_layer(&ctx, child)?;
-                            }
-                            "mirrorz" => {
-                                if seen_mirrorz {
-                                    return Err(ctx.err(
-                                        child.span().offset(),
-                                        format!(
-                                            "duplicate `mirrorz` node in template {tpl_name:?}"
-                                        ),
-                                    ));
-                                }
-                                seen_mirrorz = true;
-                                tpl.mirrorz = parse_mirrorz_layer(&ctx, child)?;
-                            }
-                            other => {
+                            tpl.params.insert(pname, default_val);
+                        }
+                        "sync" => {
+                            if seen_sync {
                                 return Err(ctx.err(
+                                    child.span().offset(),
+                                    format!("duplicate `sync` node in template {tpl_name:?}"),
+                                ));
+                            }
+                            seen_sync = true;
+                            tpl.sync = parse_sync_layer(&ctx, child)?;
+                        }
+                        "serve" => {
+                            if seen_serve {
+                                return Err(ctx.err(
+                                    child.span().offset(),
+                                    format!("duplicate `serve` node in template {tpl_name:?}"),
+                                ));
+                            }
+                            seen_serve = true;
+                            tpl.serve = parse_serve_layer(&ctx, child)?;
+                        }
+                        "mirrorz" => {
+                            if seen_mirrorz {
+                                return Err(ctx.err(
+                                    child.span().offset(),
+                                    format!("duplicate `mirrorz` node in template {tpl_name:?}"),
+                                ));
+                            }
+                            seen_mirrorz = true;
+                            tpl.mirrorz = parse_mirrorz_layer(&ctx, child)?;
+                        }
+                        other => {
+                            return Err(ctx.err(
                                     child.span().offset(),
                                     format!(
                                         "unknown child node `{other}` in template {tpl_name:?} (expected `param`, `sync`, `serve`, or `mirrorz`)"
                                     ),
                                 ));
-                            }
                         }
                     }
                 }
-
-                acc.templates.insert(tpl_name, tpl);
             }
-            "repo" => {
-                let template = node.ty().map(|t| t.value().to_owned());
-                let (args, props) = ctx.split_entries(node)?;
-                if args.len() != 1 {
-                    return Err(ctx.err(
-                        node.span().offset(),
-                        "`repo` requires exactly one positional repository name argument",
-                    ));
-                }
-                let repo_name = ctx.as_str(args[0], "repo name")?.to_owned();
-                if acc.repos.contains_key(&repo_name) {
-                    return Err(ctx.err(
-                        node.span().offset(),
-                        format!("duplicate repo definition {repo_name:?}"),
-                    ));
-                }
 
-                let mut repo = RawRepoConfig {
-                    template: template.clone(),
-                    ..RawRepoConfig::default()
-                };
+            acc.templates.insert(tpl_name, tpl);
+        }
+        "repo" => {
+            let template = node.ty().map(|t| t.value().to_owned());
+            let (args, props) = ctx.split_entries(node)?;
+            if args.len() != 1 {
+                return Err(ctx.err(
+                    node.span().offset(),
+                    "`repo` requires exactly one positional repository name argument",
+                ));
+            }
+            let repo_name = ctx.as_str(args[0], "repo name")?.to_owned();
+            if acc.repos.contains_key(&repo_name) {
+                return Err(ctx.err(
+                    node.span().offset(),
+                    format!("duplicate repo definition {repo_name:?}"),
+                ));
+            }
 
-                for (k, entry) in props {
-                    if k == "hidden" {
-                        repo.hidden = ctx.as_bool(entry, &format!("repo {repo_name:?}.hidden"))?;
-                    } else if template.is_some() {
-                        let val = ctx.as_string_or_int(
-                            entry,
-                            &format!("repo {repo_name:?} template parameter `{k}`"),
-                        )?;
-                        repo.template_params.insert(k.to_owned(), val);
-                    } else {
-                        return Err(ctx.err(
+            let mut repo = RawRepoConfig {
+                template: template.clone(),
+                ..RawRepoConfig::default()
+            };
+
+            for (k, entry) in props {
+                if k == "hidden" {
+                    repo.hidden = ctx.as_bool(entry, &format!("repo {repo_name:?}.hidden"))?;
+                } else if template.is_some() {
+                    let val = ctx.as_string_or_int(
+                        entry,
+                        &format!("repo {repo_name:?} template parameter `{k}`"),
+                    )?;
+                    repo.template_params.insert(k.to_owned(), val);
+                } else {
+                    return Err(ctx.err(
                             entry.span().offset(),
                             format!(
                                 "unknown property `{k}` on untemplated repo {repo_name:?} (only `hidden` is allowed without a `(<template>)` type annotation)"
                             ),
                         ));
-                    }
                 }
+            }
 
-                if let Some(children) = node.children() {
-                    let mut seen_sync = false;
-                    let mut seen_serve = false;
-                    let mut seen_mirrorz = false;
-                    for child in children.nodes() {
-                        match child.name().value() {
-                            "sync" => {
-                                if seen_sync {
-                                    return Err(ctx.err(
-                                        child.span().offset(),
-                                        format!("duplicate `sync` node in repo {repo_name:?}"),
-                                    ));
-                                }
-                                seen_sync = true;
-                                repo.sync = parse_sync_layer(&ctx, child)?;
-                            }
-                            "serve" => {
-                                if seen_serve {
-                                    return Err(ctx.err(
-                                        child.span().offset(),
-                                        format!("duplicate `serve` node in repo {repo_name:?}"),
-                                    ));
-                                }
-                                seen_serve = true;
-                                repo.serve = parse_serve_layer(&ctx, child)?;
-                            }
-                            "mirrorz" => {
-                                if seen_mirrorz {
-                                    return Err(ctx.err(
-                                        child.span().offset(),
-                                        format!("duplicate `mirrorz` node in repo {repo_name:?}"),
-                                    ));
-                                }
-                                seen_mirrorz = true;
-                                repo.mirrorz = parse_mirrorz_layer(&ctx, child)?;
-                            }
-                            other => {
+            if let Some(children) = node.children() {
+                let mut seen_sync = false;
+                let mut seen_serve = false;
+                let mut seen_mirrorz = false;
+                for child in children.nodes() {
+                    match child.name().value() {
+                        "sync" => {
+                            if seen_sync {
                                 return Err(ctx.err(
+                                    child.span().offset(),
+                                    format!("duplicate `sync` node in repo {repo_name:?}"),
+                                ));
+                            }
+                            seen_sync = true;
+                            repo.sync = parse_sync_layer(&ctx, child)?;
+                        }
+                        "serve" => {
+                            if seen_serve {
+                                return Err(ctx.err(
+                                    child.span().offset(),
+                                    format!("duplicate `serve` node in repo {repo_name:?}"),
+                                ));
+                            }
+                            seen_serve = true;
+                            repo.serve = parse_serve_layer(&ctx, child)?;
+                        }
+                        "mirrorz" => {
+                            if seen_mirrorz {
+                                return Err(ctx.err(
+                                    child.span().offset(),
+                                    format!("duplicate `mirrorz` node in repo {repo_name:?}"),
+                                ));
+                            }
+                            seen_mirrorz = true;
+                            repo.mirrorz = parse_mirrorz_layer(&ctx, child)?;
+                        }
+                        other => {
+                            return Err(ctx.err(
                                     child.span().offset(),
                                     format!(
                                         "unknown child node `{other}` in repo {repo_name:?} (expected `sync`, `serve`, or `mirrorz`)"
                                     ),
                                 ));
-                            }
                         }
                     }
                 }
-
-                acc.repos.insert(repo_name, repo);
             }
-            other => {
-                return Err(ctx.err(
+
+            acc.repos.insert(repo_name, repo);
+        }
+        other => {
+            return Err(ctx.err(
                     node.span().offset(),
                     format!(
                         "unknown top-level node `{other}` (expected `log-level`, `scheduler`, `metrics`, `api`, `executor`, `defaults`, `template`, or `repo`)"
                     ),
                 ));
-            }
         }
     }
 

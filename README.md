@@ -27,6 +27,31 @@
 - **`sisyphus ctl`**: Operator CLI talking to `/run/sisyphus/sisyphus.sock` (`status`, `start`, `stop`, `restart`, `reload`, `pause`, `resume`, `unit`, with `--timeout` defaulting to `15s`).
 - **`sisyphus completions <shell>`**: Generates shell completion scripts (`bash`, `zsh`, `fish`, etc.).
 - **`crates/sisyphus-schema` & `crates/sisyphus-schema-python`**: Canonical KDL v2.0.0 schema loader (`defaults` → `template` `extends` chains → `repo` overrides) with `systemd.time(7)` durations and `OnCalendar` expressions, shared between Rust `sisyphus` and Python consumers via PyO3 (`import sisyphus_schema`).
+- **`sisyphus-lsp` (`crates/sisyphus-lsp`)**: Lightweight Language Server Protocol server for Sisyphus KDL v2.0.0 catalogs providing live schema diagnostics, inlay hints (defaulted params, inherited timeouts, resolved serve paths/targets, template `extends` inheritance), hover resolved-config previews, cross-file go-to-definition (`(template)` → `templates.kdl`, `extends`, `mirrorz link-to`, `/opt/mirror-workers/...` scripts), context-aware completions, and document symbols.
+
+## Editor Support (`sisyphus-lsp`)
+
+`sisyphus-lsp` auto-discovers `sisyphus/templates.kdl` or sibling `templates.kdl` relative to the open file / workspace root (or explicit `// @templates <path>` header comments, `--templates <path>`, or LSP `initializationOptions.templates`), and reads unsaved `templates.kdl` buffers live.
+
+- **Neovim** (`nvim >= 0.11`):
+  ```lua
+  vim.lsp.config("sisyphus_lsp", {
+    cmd = { "sisyphus-lsp" },
+    filetypes = { "kdl" },
+    root_markers = { "sisyphus/templates.kdl", "templates.kdl", ".git" },
+  })
+  vim.lsp.enable("sisyphus_lsp")
+  ```
+- **Helix** (`~/.config/helix/languages.toml`):
+  ```toml
+  [language-server.sisyphus-lsp]
+  command = "sisyphus-lsp"
+
+  [[language]]
+  name = "kdl"
+  language-servers = ["sisyphus-lsp"]
+  ```
+- **Zed / VS Code**: point a generic LSP client extension at `sisyphus-lsp` for `*.kdl` files (with `tree-sitter-kdl` v2 for syntax highlighting).
 
 ## KDL v2.0.0 Schema & Composable Templates
 

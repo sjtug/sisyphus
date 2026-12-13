@@ -1,6 +1,6 @@
-mod raw;
+pub(crate) mod raw;
 pub mod size;
-mod template;
+pub(crate) mod template;
 pub mod time;
 
 use std::collections::{BTreeMap, HashSet};
@@ -592,7 +592,7 @@ fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Conf
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_repo(
+pub(crate) fn resolve_repo(
     name: String,
     repo: RawRepoConfig,
     default_sync: &SyncLayer,
@@ -982,7 +982,7 @@ fn validate_repo_name(name: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn validate_raw_sync_layer(
+pub(crate) fn validate_raw_sync_layer(
     ctx: &str,
     layer: &SyncLayer,
     allow_placeholders: bool,
@@ -1090,7 +1090,7 @@ fn validate_raw_sync_layer(
     Ok(())
 }
 
-fn validate_raw_serve_layer(ctx: &str, layer: &ServeLayer) -> Result<(), ConfigError> {
+pub(crate) fn validate_raw_serve_layer(ctx: &str, layer: &ServeLayer) -> Result<(), ConfigError> {
     if let Some(Patch::Set(s)) = &layer.path {
         reject_nul(&format!("{ctx}.path"), s)?;
     }
@@ -1164,7 +1164,10 @@ fn validate_serve_mode_invariants(
     Ok(())
 }
 
-fn validate_raw_mirrorz_layer(ctx: &str, layer: &MirrorzLayer) -> Result<(), ConfigError> {
+pub(crate) fn validate_raw_mirrorz_layer(
+    ctx: &str,
+    layer: &MirrorzLayer,
+) -> Result<(), ConfigError> {
     if let Some(Patch::Set(s)) = &layer.upstream {
         reject_nul(&format!("{ctx}.upstream"), s)?;
     }
@@ -1342,7 +1345,7 @@ fn validate_path(field: &str, path: &Path) -> Result<(), ConfigError> {
     reject_nul(field, &s)
 }
 
-fn reject_nul(field: &str, value: &str) -> Result<(), ConfigError> {
+pub(crate) fn reject_nul(field: &str, value: &str) -> Result<(), ConfigError> {
     if value.contains('\0') {
         return Err(ConfigError::Validation(format!(
             "`{field}` must not contain NUL bytes"
