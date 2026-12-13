@@ -2,7 +2,7 @@ FROM rust:1.95-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-COPY crates/sisyphus-schema ./crates/sisyphus-schema
+COPY crates ./crates
 RUN cargo build --release --locked --package sisyphus
 
 FROM debian:12-slim

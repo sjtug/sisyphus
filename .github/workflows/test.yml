@@ -25,6 +25,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: pip install maturin pytest
-      - run: maturin develop --manifest-path crates/sisyphus-schema-python/Cargo.toml
-      - run: pytest crates/sisyphus-schema-python/tests/test_sisyphus_schema.py
+      - name: Build and test Python bindings
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          python -m pip install maturin pytest
+          maturin develop --locked --manifest-path crates/sisyphus-schema-python/Cargo.toml
+          python -m pytest crates/sisyphus-schema-python/tests/test_sisyphus_schema.py
