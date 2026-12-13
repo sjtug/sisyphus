@@ -148,13 +148,7 @@ mod tests {
 
         // `sisyphus config check`
         let cli = Cli::try_parse_from([
-            "sisyphus",
-            "config",
-            "check",
-            "-c",
-            "/a.kdl",
-            "-c",
-            "/b.kdl",
+            "sisyphus", "config", "check", "-c", "/a.kdl", "-c", "/b.kdl",
         ])
         .unwrap();
         assert!(matches!(cli.command, Some(Commands::Config(_))));

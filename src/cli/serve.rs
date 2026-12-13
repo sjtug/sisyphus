@@ -177,7 +177,7 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
                 return Err("executor backend `systemd` is only supported on Linux".to_owned());
             }
         }
-        Backend::Local => Manager::new_local(config, config_paths, overrides),
+        Backend::Local => Manager::try_new_local(config, config_paths, overrides)?,
     };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

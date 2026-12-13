@@ -18,12 +18,12 @@ use self::raw::{
     MirrorzLayer, Patch, RawConfig, RawRepoConfig, RawTemplateConfig, ServeLayer, SyncLayer,
     parse_kdl_into,
 };
+pub use self::size::{SizeParseError, parse_human_size};
 use self::template::{
     ResolvedTemplateChain, instantiate_mirrorz_layer, instantiate_serve_layer,
     instantiate_sync_layer, interpolate_scoped_str, resolve_template_chains,
     substitute_template_str,
 };
-pub use self::size::{SizeParseError, parse_human_size};
 pub use self::time::{
     CalendarSpec, CalendarTimezone, SyncInterval, TimeParseError, TimeSpan, format_time_span,
     parse_calendar_spec, parse_sync_interval, parse_time_span,
@@ -712,9 +712,8 @@ fn resolve_repo(
                 "{sync_ctx}: command repository requires `interval`"
             ))
         })?;
-        let interval = parse_sync_interval(&interval_raw).map_err(|err| {
-            ConfigError::Validation(format!("{sync_ctx}.interval: {err}"))
-        })?;
+        let interval = parse_sync_interval(&interval_raw)
+            .map_err(|err| ConfigError::Validation(format!("{sync_ctx}.interval: {err}")))?;
         if let SyncInterval::TimeSpan(span) = &interval
             && span.is_zero()
         {
@@ -729,9 +728,8 @@ fn resolve_repo(
         }
         let timeout = match timeout_raw {
             Some(raw_span) => {
-                let span = parse_time_span(&raw_span).map_err(|err| {
-                    ConfigError::Validation(format!("{sync_ctx}.timeout: {err}"))
-                })?;
+                let span = parse_time_span(&raw_span)
+                    .map_err(|err| ConfigError::Validation(format!("{sync_ctx}.timeout: {err}")))?;
                 if span.is_zero() {
                     return Err(ConfigError::Validation(format!(
                         "{sync_ctx}.timeout must be > 0"
@@ -789,7 +787,9 @@ fn resolve_repo(
             patch.apply_to(&mut raw_sync_path);
         }
         let path = raw_sync_path
-            .map(|p| interpolate_scoped_str(&format!("{sync_ctx}.path"), &p, false, &name, None, None))
+            .map(|p| {
+                interpolate_scoped_str(&format!("{sync_ctx}.path"), &p, false, &name, None, None)
+            })
             .transpose()?;
 
         // Resolve combined args + append_args, then apply Phase C interpolation.
@@ -856,9 +856,7 @@ fn resolve_repo(
         patch.apply_to(&mut raw_serve_path);
     }
     let explicit_serve_path = raw_serve_path
-        .map(|p| {
-            interpolate_scoped_str(&format!("{serve_ctx}.path"), &p, false, &name, None, None)
-        })
+        .map(|p| interpolate_scoped_str(&format!("{serve_ctx}.path"), &p, false, &name, None, None))
         .transpose()?;
     if let Some(p) = &explicit_serve_path {
         reject_nul(&format!("{serve_ctx}.path"), p)?;
@@ -990,9 +988,8 @@ fn validate_raw_sync_layer(
     if let Some(raw_interval) = &layer.interval {
         reject_nul(&format!("{ctx}.interval"), raw_interval)?;
         if !allow_placeholders || !raw_interval.contains('{') {
-            let parsed = parse_sync_interval(raw_interval).map_err(|err| {
-                ConfigError::Validation(format!("{ctx}.interval: {err}"))
-            })?;
+            let parsed = parse_sync_interval(raw_interval)
+                .map_err(|err| ConfigError::Validation(format!("{ctx}.interval: {err}")))?;
             if let SyncInterval::TimeSpan(span) = parsed
                 && span.is_zero()
             {
@@ -1005,9 +1002,8 @@ fn validate_raw_sync_layer(
     if let Some(Patch::Set(raw_timeout)) = &layer.timeout {
         reject_nul(&format!("{ctx}.timeout"), raw_timeout)?;
         if !allow_placeholders || !raw_timeout.contains('{') {
-            let parsed = parse_time_span(raw_timeout).map_err(|err| {
-                ConfigError::Validation(format!("{ctx}.timeout: {err}"))
-            })?;
+            let parsed = parse_time_span(raw_timeout)
+                .map_err(|err| ConfigError::Validation(format!("{ctx}.timeout: {err}")))?;
             if parsed.is_zero() {
                 return Err(ConfigError::Validation(format!(
                     "{ctx}.timeout must be > 0"
@@ -1018,9 +1014,8 @@ fn validate_raw_sync_layer(
     if let Some(raw_retry) = &layer.retry_interval {
         reject_nul(&format!("{ctx}.retry-interval"), raw_retry)?;
         if !allow_placeholders || !raw_retry.contains('{') {
-            let parsed = parse_time_span(raw_retry).map_err(|err| {
-                ConfigError::Validation(format!("{ctx}.retry-interval: {err}"))
-            })?;
+            let parsed = parse_time_span(raw_retry)
+                .map_err(|err| ConfigError::Validation(format!("{ctx}.retry-interval: {err}")))?;
             if parsed.is_zero() {
                 return Err(ConfigError::Validation(format!(
                     "{ctx}.retry-interval must be > 0"
@@ -1422,7 +1417,10 @@ repo "crates.io-index" {
         assert!(arch.serve.no_redir_http);
         assert_eq!(arch.sync.args, vec!["-6", "--exclude", "deltachat*"]);
         assert_eq!(
-            arch.sync.env.get("use_proxy").map(ScalarValue::to_env_value),
+            arch.sync
+                .env
+                .get("use_proxy")
+                .map(ScalarValue::to_env_value),
             Some("0".to_owned())
         );
 
@@ -1602,15 +1600,11 @@ template "ext" { sync external }
             .is_err()
         );
         // Redir missing target
-        assert!(
-            Config::from_kdl_str(r#"repo "a" { sync external; serve redir }"#).is_err()
-        );
+        assert!(Config::from_kdl_str(r#"repo "a" { sync external; serve redir }"#).is_err());
         // Broken mirrorz link-to & cycle
         assert!(
-            Config::from_kdl_str(
-                r#"repo "a" { sync external; mirrorz link-to="missing" }"#
-            )
-            .is_err()
+            Config::from_kdl_str(r#"repo "a" { sync external; mirrorz link-to="missing" }"#)
+                .is_err()
         );
         assert!(
             Config::from_kdl_str(

@@ -375,7 +375,7 @@ impl RepoEntry {
     fn retry_limit(&self) -> u32 {
         self.repo
             .as_ref()
-            .map_or(1, |r| r.sync.effective_retry().max(1))
+            .map_or(1, |r| r.sync.effective_max_attempts().max(1))
     }
 
     fn retry_interval(&self) -> TimeSpan {
@@ -558,7 +558,7 @@ pub struct Manager {
     metrics_snapshot: Arc<RwLock<ManagerMetricsSnapshot>>,
     api_snapshot: Arc<RwLock<ApiReadSnapshot>>,
     metrics: SisyphusMetrics,
-    config_path: Option<PathBuf>,
+    config_paths: Vec<PathBuf>,
     cli_overrides: CliOverrides,
     startup_immutable: ImmutableStartupConfig,
     wake_tx: mpsc::Sender<()>,
@@ -569,7 +569,7 @@ impl Manager {
     /// Creates a `Manager` configured for the `systemd` backend using `client`.
     pub fn new_systemd(
         config: Config,
-        config_path: Option<PathBuf>,
+        config_paths: Vec<PathBuf>,
         cli_overrides: CliOverrides,
         client: Arc<dyn SystemdClient>,
     ) -> Result<Arc<Self>, String> {
@@ -597,7 +597,7 @@ impl Manager {
         };
         Self::build(
             config,
-            config_path,
+            config_paths,
             cli_overrides,
             backend,
             wake_tx,
@@ -608,17 +608,17 @@ impl Manager {
     /// Creates a `Manager` configured for the isolated legacy `local` backend.
     pub fn new_local(
         config: Config,
-        config_path: Option<PathBuf>,
+        config_paths: Vec<PathBuf>,
         cli_overrides: CliOverrides,
     ) -> Arc<Self> {
         // Preserve the infallible CLI entry point, but never silently discard state.
-        Self::try_new_local(config, config_path, cli_overrides)
+        Self::try_new_local(config, config_paths, cli_overrides)
             .unwrap_or_else(|err| panic!("cannot initialize local manager: {err}"))
     }
 
     pub fn try_new_local(
         config: Config,
-        config_path: Option<PathBuf>,
+        config_paths: Vec<PathBuf>,
         cli_overrides: CliOverrides,
     ) -> Result<Arc<Self>, String> {
         let (wake_tx, wake_rx) = mpsc::channel(64);
@@ -630,7 +630,7 @@ impl Manager {
         };
         Self::build(
             config,
-            config_path,
+            config_paths,
             cli_overrides,
             backend,
             wake_tx,
@@ -640,7 +640,7 @@ impl Manager {
 
     fn build(
         config: Config,
-        config_path: Option<PathBuf>,
+        config_paths: Vec<PathBuf>,
         cli_overrides: CliOverrides,
         backend: BackendRuntime,
         wake_tx: mpsc::Sender<()>,
@@ -665,12 +665,12 @@ impl Manager {
         let mut external_repos = Vec::new();
 
         for repo in config.repos {
-            if repo.disabled {
-                continue;
-            }
             match repo.sync.sync_type {
                 SyncType::External => external_repos.push(repo),
-                SyncType::ShellScript => {
+                SyncType::Command => {
+                    if !repo.sync.enabled {
+                        continue;
+                    }
                     let name = repo.name.clone();
                     worker_order.push(name.clone());
                     let mut ckpt = saved.remove(&name);
@@ -732,7 +732,7 @@ impl Manager {
             metrics_snapshot,
             api_snapshot,
             metrics,
-            config_path,
+            config_paths,
             cli_overrides,
             startup_immutable,
             wake_tx,
@@ -1123,15 +1123,15 @@ impl Manager {
         self.trigger_worker(name, force).await
     }
 
-    /// Reloads configuration from `self.config_path`, re-applying startup [`CliOverrides`]
-    /// so host CLI flags are never clobbered by defaults inside `config.toml`.
+    /// Reloads configuration from `self.config_paths`, re-applying startup [`CliOverrides`]
+    /// so host CLI flags are never clobbered by defaults inside KDL configs.
     pub async fn reload_from_file(&self) -> Result<ReloadSummary, ControlError> {
-        let Some(path) = &self.config_path else {
+        if self.config_paths.is_empty() {
             return Err(ControlError::ReloadFailed(
-                "manager was constructed without a config_path".to_owned(),
+                "manager was constructed without config paths".to_owned(),
             ));
-        };
-        let new_cfg = Config::load_file(path, &self.cli_overrides)
+        }
+        let new_cfg = Config::load_files(&self.config_paths, &self.cli_overrides)
             .map_err(|err| ControlError::ReloadFailed(err.to_string()))?;
         self.reload_config(new_cfg).await
     }
@@ -1156,12 +1156,12 @@ impl Manager {
         let mut updated = 0usize;
 
         for repo in new_cfg.repos {
-            if repo.disabled {
-                continue;
-            }
             match repo.sync.sync_type {
                 SyncType::External => new_external.push(repo),
-                SyncType::ShellScript => {
+                SyncType::Command => {
+                    if !repo.sync.enabled {
+                        continue;
+                    }
                     let name = repo.name.clone();
                     new_order.push(name.clone());
                     if let Some(mut existing) = old_workers.remove(&name) {
@@ -2439,7 +2439,7 @@ fn build_worker_detail(inner: &ManagerInner, name: &str) -> WorkerDetail {
 
     WorkerDetail {
         name: entry.name.clone(),
-        sync_type: SyncType::ShellScript,
+        sync_type: SyncType::Command,
         unit_name: unit,
         state: state.to_owned(),
         running,

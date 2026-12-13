@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use indexmap::IndexMap;
 use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 
-use super::time::{parse_time_span, TimeSpan};
+use super::time::{TimeSpan, parse_time_span};
 use super::{Backend, ConfigError, LogLevel, ScalarValue, ServeMode, ShowHidden, UnifiedMode};
 
 /// Explicit layer patch for nullable optional fields (`#null` clears an
@@ -269,6 +269,9 @@ impl MirrorzLayer {
     }
 }
 
+type SplitEntries<'n> = (Vec<&'n KdlEntry>, Vec<(&'n str, &'n KdlEntry)>);
+type ListenContainer = (Option<Vec<String>>, Option<Patch<PathBuf>>);
+
 struct ParseCtx<'a> {
     source_name: &'a str,
     input: &'a str,
@@ -318,10 +321,7 @@ impl<'a> ParseCtx<'a> {
         if let Some(ty) = entry.ty() {
             return Err(self.err(
                 entry.span().offset(),
-                format!(
-                    "unexpected value type annotation `({})`",
-                    ty.value()
-                ),
+                format!("unexpected value type annotation `({})`", ty.value()),
             ));
         }
         Ok(())
@@ -337,10 +337,7 @@ impl<'a> ParseCtx<'a> {
         Ok(())
     }
 
-    fn split_entries<'n>(
-        &self,
-        node: &'n KdlNode,
-    ) -> Result<(Vec<&'n KdlEntry>, Vec<(&'n str, &'n KdlEntry)>), ConfigError> {
+    fn split_entries<'n>(&self, node: &'n KdlNode) -> Result<SplitEntries<'n>, ConfigError> {
         let mut args = Vec::new();
         let mut props = Vec::new();
         let mut seen_props = HashSet::new();
@@ -353,10 +350,7 @@ impl<'a> ParseCtx<'a> {
                     if !seen_props.insert(key) {
                         return Err(self.err(
                             entry.span().offset(),
-                            format!(
-                                "duplicate property `{key}` on `{}`",
-                                node.name().value()
-                            ),
+                            format!("duplicate property `{key}` on `{}`", node.name().value()),
                         ));
                     }
                     props.push((key, entry));
@@ -435,7 +429,8 @@ impl<'a> ParseCtx<'a> {
 
     fn as_time_span(&self, entry: &KdlEntry, what: &str) -> Result<TimeSpan, ConfigError> {
         let raw = self.as_str(entry, what)?;
-        parse_time_span(raw).map_err(|err| self.err(entry.span().offset(), format!("{what}: {err}")))
+        parse_time_span(raw)
+            .map_err(|err| self.err(entry.span().offset(), format!("{what}: {err}")))
     }
 
     fn as_scalar_or_null(
@@ -592,7 +587,7 @@ fn parse_listen_container(
     node: &KdlNode,
     section: &str,
     allow_unix_socket: bool,
-) -> Result<(Option<Vec<String>>, Option<Patch<PathBuf>>), ConfigError> {
+) -> Result<ListenContainer, ConfigError> {
     ctx.reject_node_ty(node)?;
     let (args, props) = ctx.split_entries(node)?;
     if let Some(arg) = args.first() {
@@ -611,10 +606,12 @@ fn parse_listen_container(
                 prop_listen = Some(vec![s.to_owned()]);
             }
             "unix-socket" if allow_unix_socket => {
-                unix_socket = Some(match ctx.as_nullable_string(entry, "api.admin.unix-socket")? {
-                    Patch::Set(s) => Patch::Set(PathBuf::from(s)),
-                    Patch::Clear => Patch::Clear,
-                });
+                unix_socket = Some(
+                    match ctx.as_nullable_string(entry, "api.admin.unix-socket")? {
+                        Patch::Set(s) => Patch::Set(PathBuf::from(s)),
+                        Patch::Clear => Patch::Clear,
+                    },
+                );
             }
             other => {
                 return Err(ctx.err(
@@ -709,10 +706,9 @@ fn parse_sync_layer(ctx: &ParseCtx<'_>, node: &KdlNode) -> Result<SyncLayer, Con
             match child.name().value() {
                 "args" => {
                     if seen_args {
-                        return Err(ctx.err(
-                            child.span().offset(),
-                            "duplicate `args` node in `sync`",
-                        ));
+                        return Err(
+                            ctx.err(child.span().offset(), "duplicate `args` node in `sync`")
+                        );
                     }
                     seen_args = true;
                     layer.args = Some(ctx.parse_string_list(child, "sync.args")?);
@@ -729,10 +725,9 @@ fn parse_sync_layer(ctx: &ParseCtx<'_>, node: &KdlNode) -> Result<SyncLayer, Con
                 }
                 "env" => {
                     if seen_env {
-                        return Err(ctx.err(
-                            child.span().offset(),
-                            "duplicate `env` node in `sync`",
-                        ));
+                        return Err(
+                            ctx.err(child.span().offset(), "duplicate `env` node in `sync`")
+                        );
                     }
                     seen_env = true;
                     ctx.reject_node_ty(child)?;
@@ -787,9 +782,7 @@ fn parse_serve_layer(ctx: &ParseCtx<'_>, node: &KdlNode) -> Result<ServeLayer, C
             "s3-bucket" => {
                 layer.s3_bucket = Some(ctx.as_nullable_string(entry, "serve.s3-bucket")?)
             }
-            "strip-prefix" => {
-                layer.strip_prefix = Some(ctx.as_bool(entry, "serve.strip-prefix")?)
-            }
+            "strip-prefix" => layer.strip_prefix = Some(ctx.as_bool(entry, "serve.strip-prefix")?),
             "show-hidden" => {
                 layer.show_hidden = Some(match entry.value() {
                     KdlValue::Bool(b) => ShowHidden::Bool(*b),
@@ -866,9 +859,7 @@ fn parse_mirrorz_layer(ctx: &ParseCtx<'_>, node: &KdlNode) -> Result<MirrorzLaye
     for (k, entry) in props {
         match k {
             "publish" => layer.publish = Some(ctx.as_bool(entry, "mirrorz.publish")?),
-            "upstream" => {
-                layer.upstream = Some(ctx.as_nullable_string(entry, "mirrorz.upstream")?)
-            }
+            "upstream" => layer.upstream = Some(ctx.as_nullable_string(entry, "mirrorz.upstream")?),
             "link-to" => layer.link_to = Some(ctx.as_nullable_string(entry, "mirrorz.link-to")?),
             "url" => layer.url = Some(ctx.as_nullable_string(entry, "mirrorz.url")?),
             other => {
@@ -1098,12 +1089,11 @@ pub(crate) fn parse_kdl_into(
                                 Some(ctx.as_str(entry, "executor.slice")?.to_owned());
                         }
                         "runs-dir" => {
-                            acc.executor.systemd.runs_dir = Some(
-                                match ctx.as_nullable_string(entry, "executor.runs-dir")? {
+                            acc.executor.systemd.runs_dir =
+                                Some(match ctx.as_nullable_string(entry, "executor.runs-dir")? {
                                     Patch::Set(s) => Patch::Set(PathBuf::from(s)),
                                     Patch::Clear => Patch::Clear,
-                                },
-                            );
+                                });
                         }
                         "stop-on-exit" => {
                             acc.executor.systemd.stop_on_exit =
@@ -1214,10 +1204,7 @@ pub(crate) fn parse_kdl_into(
                 }
                 let tpl_name = ctx.as_str(args[0], "template name")?.to_owned();
                 if tpl_name.trim().is_empty() {
-                    return Err(ctx.err(
-                        args[0].span().offset(),
-                        "template name must not be empty",
-                    ));
+                    return Err(ctx.err(args[0].span().offset(), "template name must not be empty"));
                 }
                 if acc.templates.contains_key(&tpl_name) {
                     return Err(ctx.err(
@@ -1288,7 +1275,9 @@ pub(crate) fn parse_kdl_into(
                                         "default" => {
                                             default_val = Some(ctx.as_string_or_int(
                                                 pentry,
-                                                &format!("template {tpl_name:?} param {pname:?} default"),
+                                                &format!(
+                                                    "template {tpl_name:?} param {pname:?} default"
+                                                ),
                                             )?);
                                         }
                                         other => {
@@ -1325,7 +1314,9 @@ pub(crate) fn parse_kdl_into(
                                 if seen_mirrorz {
                                     return Err(ctx.err(
                                         child.span().offset(),
-                                        format!("duplicate `mirrorz` node in template {tpl_name:?}"),
+                                        format!(
+                                            "duplicate `mirrorz` node in template {tpl_name:?}"
+                                        ),
                                     ));
                                 }
                                 seen_mirrorz = true;

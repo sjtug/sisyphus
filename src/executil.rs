@@ -193,8 +193,11 @@ fn is_stripped_env_key(key: &OsStr) -> bool {
     }
     #[cfg(not(unix))]
     {
-        key.to_str()
-            .is_some_and(|s| STRIPPED_ENV_PREFIXES.iter().any(|prefix| s.starts_with(prefix)))
+        key.to_str().is_some_and(|s| {
+            STRIPPED_ENV_PREFIXES
+                .iter()
+                .any(|prefix| s.starts_with(prefix))
+        })
     }
 }
 

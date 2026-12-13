@@ -59,26 +59,15 @@ fn systemd_config(tmp: &Path, body: &str) -> (Config, std::path::PathBuf, std::p
     let runs = tmp.join("runs");
     let full = format!(
         r#"
-[scheduler]
-poll_interval = "1s"
-concurrent_limit = 2
-checkpoint = "{ckpt}"
-
-[executor]
-backend = "systemd"
-
-[executor.systemd]
-unit_template = "sisyphus-sync@.service"
-slice = "sisyphus-sync.slice"
-runs_dir = "{runs}"
-record_missing_grace = "1s"
+scheduler poll-interval="1s" concurrent-limit=2 checkpoint="{ckpt}"
+executor systemd unit-template="sisyphus-sync@.service" slice="sisyphus-sync.slice" runs-dir="{runs}" record-missing-grace="1s"
 
 {body}
 "#,
         ckpt = ckpt.display(),
         runs = runs.display(),
     );
-    let cfg_path = tmp.join("config.toml");
+    let cfg_path = tmp.join("config.kdl");
     fs::write(&cfg_path, &full).unwrap();
     let cfg = Config::load_file(&cfg_path, &CliOverrides::default()).unwrap();
     (cfg, cfg_path, runs)
@@ -90,19 +79,14 @@ async fn scheduled_launch_durable_runlog_and_deployment_survival() {
     let (cfg, cfg_path, runs) = systemd_config(
         tmp.path(),
         r#"
-[repos."a/_b".sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "1h"
-retry = 2
-retry_interval = "1s"
+repo "a/_b" { sync script="/bin/true" interval="1h" max-attempts=2 retry-interval="1s" }
 "#,
     );
 
     let fake = Arc::new(FakeSystemdClient::new());
     let mgr1 = Manager::new_systemd(
         cfg.clone(),
-        Some(cfg_path.clone()),
+        vec![cfg_path.clone()],
         CliOverrides::default(),
         fake.clone(),
     )
@@ -130,7 +114,7 @@ retry_interval = "1s"
 
     // Manager #2 starts from persisted checkpoint.json and adopts the running unit without double launch.
     let mgr2 =
-        Manager::new_systemd(cfg, Some(cfg_path), CliOverrides::default(), fake.clone()).unwrap();
+        Manager::new_systemd(cfg, vec![cfg_path], CliOverrides::default(), fake.clone()).unwrap();
     mgr2.reconcile_once().await.unwrap();
     assert_eq!(
         fake.started_units().len(),
@@ -177,10 +161,7 @@ async fn finished_while_down_record_consumed_after_unit_unloaded() {
     let (cfg, cfg_path, runs) = systemd_config(
         tmp.path(),
         r#"
-[repos.quick-ok.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "1h"
+repo "quick-ok" { sync script="/bin/true" interval="1h" }
 "#,
     );
 
@@ -217,7 +198,7 @@ interval = "1h"
 
     let fake = Arc::new(FakeSystemdClient::new());
     let mgr =
-        Manager::new_systemd(cfg, Some(cfg_path), CliOverrides::default(), fake.clone()).unwrap();
+        Manager::new_systemd(cfg, vec![cfg_path], CliOverrides::default(), fake.clone()).unwrap();
     mgr.reconcile_once().await.unwrap();
 
     assert!(load_pending(&runs).unwrap().is_empty());
@@ -235,16 +216,13 @@ async fn interleaving_race_and_stale_mismatched_record_do_not_clear_outstanding(
     let (cfg, cfg_path, runs) = systemd_config(
         tmp.path(),
         r#"
-[repos.slow.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "1s"
+repo "slow" { sync script="/bin/true" interval="1s" }
 "#,
     );
 
     let fake = Arc::new(FakeSystemdClient::new());
     let mgr =
-        Manager::new_systemd(cfg, Some(cfg_path), CliOverrides::default(), fake.clone()).unwrap();
+        Manager::new_systemd(cfg, vec![cfg_path], CliOverrides::default(), fake.clone()).unwrap();
 
     // Tick 1 launches `slow`.
     mgr.reconcile_once().await.unwrap();
@@ -307,19 +285,8 @@ async fn failed_start_unit_releases_slot_and_deduplicates_exec_start_pre_record(
     let (cfg, cfg_path, runs) = systemd_config(
         tmp.path(),
         r#"
-[repos.alpha.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "1h"
-retry = 2
-retry_interval = "1min"
-
-[repos.beta.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "1h"
-retry = 2
-retry_interval = "1min"
+repo "alpha" { sync script="/bin/true" interval="1h" max-attempts=2 retry-interval="1min" }
+repo "beta" { sync script="/bin/true" interval="1h" max-attempts=2 retry-interval="1min" }
 "#,
     );
 
@@ -372,7 +339,7 @@ retry_interval = "1min"
     });
 
     let mgr =
-        Manager::new_systemd(cfg, Some(cfg_path), CliOverrides::default(), fake.clone()).unwrap();
+        Manager::new_systemd(cfg, vec![cfg_path], CliOverrides::default(), fake.clone()).unwrap();
     mgr.reconcile_once().await.unwrap();
 
     // Neither worker leaked an active slot; both entered retry backoff cleanly.
@@ -395,23 +362,14 @@ async fn missing_record_recovery_terminal_fallback_and_unloaded_grace() {
     let (cfg, cfg_path, _runs) = systemd_config(
         tmp.path(),
         r#"
-[repos.loaded-fail.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "1h"
-retry = 1
-
-[repos.unloaded-lost.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "1h"
-retry = 1
+repo "loaded-fail" { sync script="/bin/true" interval="1h" max-attempts=1 }
+repo "unloaded-lost" { sync script="/bin/true" interval="1h" max-attempts=1 }
 "#,
     );
 
     let fake = Arc::new(FakeSystemdClient::new());
     let mgr =
-        Manager::new_systemd(cfg, Some(cfg_path), CliOverrides::default(), fake.clone()).unwrap();
+        Manager::new_systemd(cfg, vec![cfg_path], CliOverrides::default(), fake.clone()).unwrap();
     mgr.reconcile_once().await.unwrap();
     assert_eq!(mgr.detail().active_workers, 2);
 
@@ -465,18 +423,13 @@ async fn fail_then_succeed_retry_keeps_legacy_fail_sync_zero() {
     let (cfg, cfg_path, runs) = systemd_config(
         tmp.path(),
         r#"
-[repos.flaky.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "1h"
-retry = 3
-retry_interval = "1s"
+repo "flaky" { sync script="/bin/true" interval="1h" max-attempts=3 retry-interval="1s" }
 "#,
     );
 
     let fake = Arc::new(FakeSystemdClient::new());
     let mgr =
-        Manager::new_systemd(cfg, Some(cfg_path), CliOverrides::default(), fake.clone()).unwrap();
+        Manager::new_systemd(cfg, vec![cfg_path], CliOverrides::default(), fake.clone()).unwrap();
 
     // Attempt 1 launches and fails.
     mgr.reconcile_once().await.unwrap();
@@ -559,19 +512,8 @@ async fn manual_external_start_no_retry_and_manual_stop_canceled() {
     let (cfg, cfg_path, runs) = systemd_config(
         tmp.path(),
         r#"
-[repos.manual-fail.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "1h"
-retry = 3
-retry_interval = "1s"
-
-[repos.manual-stop.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "1h"
-retry = 3
-retry_interval = "1s"
+repo "manual-fail" { sync script="/bin/true" interval="1h" max-attempts=3 retry-interval="1s" }
+repo "manual-stop" { sync script="/bin/true" interval="1h" max-attempts=3 retry-interval="1s" }
 "#,
     );
 
@@ -591,7 +533,7 @@ retry_interval = "1s"
 
     let fake = Arc::new(FakeSystemdClient::new());
     let mgr =
-        Manager::new_systemd(cfg, Some(cfg_path), CliOverrides::default(), fake.clone()).unwrap();
+        Manager::new_systemd(cfg, vec![cfg_path], CliOverrides::default(), fake.clone()).unwrap();
 
     // Operator runs `systemctl start sisyphus-sync@manual-fail.service` externally.
     let ext_inv = fake.insert_running_unit("sisyphus-sync@manual-fail.service", None);
@@ -660,32 +602,18 @@ retry_interval = "1s"
 #[tokio::test]
 async fn reload_from_file_preserves_cli_overrides_and_drains_removed_active_repo() {
     let tmp = TempDir::new().unwrap();
-    let cfg_path = tmp.path().join("config.toml");
+    let cfg_path = tmp.path().join("config.kdl");
     let host_ckpt = tmp.path().join("host-checkpoint.json");
     let host_runs = tmp.path().join("host-runs");
 
-    // On-disk config has Docker Compose defaults (`local`, `/data/checkpoint.json`),
-    // overridden at startup by CliOverrides (mirroring native host sisyphus.service).
-    let initial_toml = r#"
-[scheduler]
-poll_interval = "10s"
-concurrent_limit = 2
-checkpoint = "/data/checkpoint.json"
-
-[metrics]
-listen = ":8081"
-
-[repos.alpha.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "1h"
-
-[repos.beta.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "1h"
+    // On-disk config has defaults overridden at startup by CliOverrides.
+    let initial_kdl = r#"
+scheduler poll-interval="10s" concurrent-limit=2 checkpoint="/data/checkpoint.json"
+metrics listen=":8081"
+repo "alpha" { sync script="/bin/true" interval="1h" }
+repo "beta" { sync script="/bin/true" interval="1h" }
 "#;
-    fs::write(&cfg_path, initial_toml).unwrap();
+    fs::write(&cfg_path, initial_kdl).unwrap();
 
     let overrides = CliOverrides {
         checkpoint: Some(host_ckpt.clone()),
@@ -699,7 +627,7 @@ interval = "1h"
 
     let cfg = Config::load_file(&cfg_path, &overrides).unwrap();
     let fake = Arc::new(FakeSystemdClient::new());
-    let mgr = Manager::new_systemd(cfg, Some(cfg_path.clone()), overrides, fake.clone()).unwrap();
+    let mgr = Manager::new_systemd(cfg, vec![cfg_path.clone()], overrides, fake.clone()).unwrap();
 
     // Launch alpha & beta.
     mgr.reconcile_once().await.unwrap();
@@ -709,26 +637,13 @@ interval = "1h"
     assert!(host_ckpt.exists());
 
     // Update on-disk config: remove alpha, add gamma, bump concurrent_limit=4, change metrics.listen.
-    let updated_toml = r#"
-[scheduler]
-poll_interval = "15s"
-concurrent_limit = 4
-checkpoint = "/data/checkpoint.json"
-
-[metrics]
-listen = ":9999"
-
-[repos.beta.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "1h"
-
-[repos.gamma.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "1h"
+    let updated_kdl = r#"
+scheduler poll-interval="15s" concurrent-limit=4 checkpoint="/data/checkpoint.json"
+metrics listen=":9999"
+repo "beta" { sync script="/bin/true" interval="1h" }
+repo "gamma" { sync script="/bin/true" interval="1h" }
 "#;
-    fs::write(&cfg_path, updated_toml).unwrap();
+    fs::write(&cfg_path, updated_kdl).unwrap();
 
     let reload = mgr.reload_from_file().await.unwrap();
     assert_eq!(reload.added, 1);
@@ -784,42 +699,17 @@ async fn listener_isolation_summary_visibility_and_unix_ctl() {
     let (cfg, cfg_path, _runs) = systemd_config(
         tmp.path(),
         r#"
-[repos.visible-shell.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "1h"
-
-[repos.hidden-shell]
-hidden = true
-[repos.hidden-shell.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "1h"
-
-[repos.disabled-shell]
-disabled = true
-[repos.disabled-shell.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "1h"
-
-[repos.external-visible.sync]
-type = "external"
-
-[repos.external-hidden]
-hidden = true
-[repos.external-hidden.sync]
-type = "external"
-
-[repos.external-disabled]
-disabled = true
-[repos.external-disabled.sync]
-type = "external"
+repo "visible-shell" { sync script="/bin/true" interval="1h" }
+repo "hidden-shell" hidden=#true { sync script="/bin/true" interval="1h" }
+repo "disabled-shell" { sync enabled=#false script="/bin/true" interval="1h" }
+repo "external-visible" { sync external }
+repo "external-hidden" hidden=#true { sync external }
+/- repo "external-disabled" { sync external }
 "#,
     );
 
     let fake = Arc::new(FakeSystemdClient::new());
-    let mgr = Manager::new_systemd(cfg, Some(cfg_path), CliOverrides::default(), fake).unwrap();
+    let mgr = Manager::new_systemd(cfg, vec![cfg_path], CliOverrides::default(), fake).unwrap();
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let state = ApiState {
         manager: mgr.clone(),
@@ -1013,20 +903,13 @@ async fn legacy_local_backend_executes_script_and_updates_checkpoint_and_metrics
     }
 
     let ckpt = tmp.path().join("checkpoint.json");
-    let cfg_path = tmp.path().join("config.local.toml");
+    let cfg_path = tmp.path().join("config.local.kdl");
     fs::write(
         &cfg_path,
         format!(
             r#"
-[scheduler]
-poll_interval = "1s"
-concurrent_limit = 1
-checkpoint = "{ckpt}"
-
-[repos.local-demo.sync]
-type = "shell_script"
-script = "{script}"
-interval = "1h"
+scheduler poll-interval="1s" concurrent-limit=1 checkpoint="{ckpt}"
+repo "local-demo" {{ sync script="{script}" interval="1h" }}
 "#,
             ckpt = ckpt.display(),
             script = script.display(),
@@ -1035,7 +918,7 @@ interval = "1h"
     .unwrap();
 
     let cfg = Config::load_file(&cfg_path, &CliOverrides::default()).unwrap();
-    let mgr = Manager::new_local(cfg, Some(cfg_path), CliOverrides::default());
+    let mgr = Manager::new_local(cfg, vec![cfg_path], CliOverrides::default());
 
     // Launch local worker.
     mgr.reconcile_once().await.unwrap();
@@ -1051,10 +934,7 @@ interval = "1h"
 
     assert_eq!(mgr.metrics().success_sync_count("local-demo"), 1);
     assert_eq!(mgr.metrics().fail_sync_count("local-demo"), 0);
-    assert_eq!(
-        fs::read_to_string(&marker).unwrap().trim(),
-        "local-demo:local-demo"
-    );
+    assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "local-demo:");
     assert!(ckpt.exists());
 }
 
@@ -1095,24 +975,17 @@ async fn summary_exposes_running_state_after_timeout_and_preserves_last_success_
     let (cfg, cfg_path, runs) = systemd_config(
         tmp.path(),
         r#"
-[repos.s3-heavy.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "1h"
-retry = 2
-retry_interval = "30s"
-
-[repos.ubuntu-cdimage.sync]
-type = "external"
-[repos.ubuntu-cdimage.serve]
-mode = "redir"
-target = "{scheme}://ftp.sjtu.edu.cn/ubuntu-cd"
+repo "s3-heavy" { sync script="/bin/true" interval="1h" max-attempts=2 retry-interval="30s" }
+repo "ubuntu-cdimage" {
+    sync external
+    serve redir target="{scheme}://ftp.sjtu.edu.cn/ubuntu-cd"
+}
 "#,
     );
 
     let fake = Arc::new(FakeSystemdClient::new());
     let mgr =
-        Manager::new_systemd(cfg, Some(cfg_path), CliOverrides::default(), fake.clone()).unwrap();
+        Manager::new_systemd(cfg, vec![cfg_path], CliOverrides::default(), fake.clone()).unwrap();
 
     // 1. Initial successful run sets LastFinished / last_success_timestamp_seconds.
     mgr.reconcile_once().await.unwrap();
@@ -1228,17 +1101,8 @@ async fn calendar_sync_interval_schedules_on_elapsed_boundary_and_waits_for_next
     let (cfg, cfg_path, runs) = systemd_config(
         tmp.path(),
         r#"
-[repos.cal-due.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "daily UTC"
-retry = 1
-retry_interval = "5s"
-
-[repos.cal-future.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "2199-01-01 00:00:00 UTC"
+repo "cal-due" { sync script="/bin/true" interval="daily UTC" max-attempts=1 retry-interval="5s" }
+repo "cal-future" { sync script="/bin/true" interval="2199-01-01 00:00:00 UTC" }
 "#,
     );
 
@@ -1260,7 +1124,7 @@ interval = "2199-01-01 00:00:00 UTC"
 
     let fake = Arc::new(FakeSystemdClient::new());
     let mgr =
-        Manager::new_systemd(cfg, Some(cfg_path), CliOverrides::default(), fake.clone()).unwrap();
+        Manager::new_systemd(cfg, vec![cfg_path], CliOverrides::default(), fake.clone()).unwrap();
 
     // Check admin detail exposes normalized calendar spec, interval_secs=0, and next_run_at.
     let detail_due = mgr.get_worker("cal-due").unwrap();
@@ -1318,21 +1182,14 @@ async fn does_not_readopt_consumed_or_deactivating_unit_after_runlog_record() {
     let (cfg, cfg_path, runs) = systemd_config(
         tmp.path(),
         r#"
-[repos.alpha.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "1h"
-
-[repos.beta.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "1h"
+repo "alpha" { sync script="/bin/true" interval="1h" }
+repo "beta" { sync script="/bin/true" interval="1h" }
 "#,
     );
 
     let fake = Arc::new(FakeSystemdClient::new());
     let mgr =
-        Manager::new_systemd(cfg, Some(cfg_path), CliOverrides::default(), fake.clone()).unwrap();
+        Manager::new_systemd(cfg, vec![cfg_path], CliOverrides::default(), fake.clone()).unwrap();
 
     // Launch alpha and beta.
     mgr.reconcile_once().await.unwrap();
@@ -1433,20 +1290,11 @@ fn durable_config(tmp: &Path) -> Config {
     let (mut cfg, _, _) = systemd_config(
         tmp,
         r#"
-[presets.sync.timed]
-type = "shell_script"
-script = "/bin/true"
-interval = "1h"
-timeout = "1min"
-retry = 2
-retry_interval = "5min"
-
-[repos.a.sync]
-presets = ["timed"]
-
-[repos.b.sync]
-presets = ["timed"]
-timeout = "2min"
+template "timed" {
+    sync script="/bin/true" interval="1h" timeout="1min" max-attempts=2 retry-interval="5min"
+}
+(timed)repo "a"
+(timed)repo "b" { sync timeout="2min" }
 "#,
     );
     cfg.scheduler.concurrent_limit = 1;
@@ -1454,7 +1302,13 @@ timeout = "2min"
 }
 
 fn manager(cfg: &Config, fake: &Arc<FakeSystemdClient>) -> Arc<Manager> {
-    Manager::new_systemd(cfg.clone(), None, CliOverrides::default(), fake.clone()).unwrap()
+    Manager::new_systemd(
+        cfg.clone(),
+        Vec::new(),
+        CliOverrides::default(),
+        fake.clone(),
+    )
+    .unwrap()
 }
 
 fn saved_attempt(cfg: &Config) -> OutstandingLaunch {
@@ -1495,14 +1349,19 @@ fn invalid_checkpoint_blocks_startup_for_both_backends() {
             fs::write(path, "bad checkpoint").unwrap();
         }
         assert!(
-            Manager::new_systemd(cfg.clone(), None, CliOverrides::default(), fake.clone())
-                .err()
-                .unwrap()
-                .contains("failed to load checkpoint")
+            Manager::new_systemd(
+                cfg.clone(),
+                Vec::new(),
+                CliOverrides::default(),
+                fake.clone()
+            )
+            .err()
+            .unwrap()
+            .contains("failed to load checkpoint")
         );
         let mut local = cfg.clone();
         local.executor.backend = Backend::Local;
-        assert!(Manager::try_new_local(local, None, CliOverrides::default()).is_err());
+        assert!(Manager::try_new_local(local, Vec::new(), CliOverrides::default()).is_err());
     }
     assert!(fake.started_units().is_empty());
 }
@@ -1817,7 +1676,7 @@ async fn reload_prunes_disabled_worker_but_keeps_unchanged_counters() {
     mgr.reconcile_once().await.unwrap();
     fake.finish_unit(B_UNIT, "success", "exited", 0, true);
     mgr.reconcile_once().await.unwrap();
-    cfg.repos[0].disabled = true;
+    cfg.repos[0].sync.enabled = false;
     cfg.log_level = LogLevel::Debug;
     cfg.executor.systemd.stop_on_exit = true;
     cfg.executor.systemd.record_missing_grace = TimeSpan::from_secs(30);
@@ -1890,11 +1749,12 @@ async fn local_attempt_deadline_and_shutdown_reap_children() {
     cfg.executor.backend = Backend::Local;
     cfg.scheduler.poll_interval = TimeSpan::from_secs(120);
     for r in &mut cfg.repos {
-        r.sync.script = Some("sleep 60".to_owned());
-        r.sync.retry = Some(1);
+        r.sync.script = Some("sleep".to_owned());
+        r.sync.args = vec!["60".to_owned()];
+        r.sync.max_attempts = Some(1);
     }
     cfg.repos[0].sync.timeout = Some(TimeSpan::from_micros(200_000));
-    let mgr = Manager::try_new_local(cfg.clone(), None, CliOverrides::default()).unwrap();
+    let mgr = Manager::try_new_local(cfg.clone(), Vec::new(), CliOverrides::default()).unwrap();
     let (shutdown, rx) = watch::channel(false);
     let task = tokio::spawn({
         let mgr = mgr.clone();

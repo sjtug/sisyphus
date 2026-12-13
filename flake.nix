@@ -69,7 +69,7 @@
               pkgs.rustPlatform.maturinBuildHook
             ];
             nativeCheckInputs = [ pkgs.python3Packages.pytestCheckHook ];
-            pytestFlagsArray = [ "crates/sisyphus-schema-python/tests/test_sisyphus_schema.py" ];
+            enabledTestPaths = [ "crates/sisyphus-schema-python/tests/test_sisyphus_schema.py" ];
             pythonImportsCheck = [ "sisyphus_schema" ];
           };
         in

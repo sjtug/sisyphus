@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use clap::{ArgAction, ArgGroup, Args};
 use sisyphus_schema::config::{CliOverrides, Config};
 
-use crate::executil::{RepoSelector, build_sync_env_vars, exec_repo, prepare_command, resolve_repo};
+use crate::executil::{
+    RepoSelector, build_sync_env_vars, exec_repo, prepare_command, resolve_repo,
+};
 
 #[derive(Debug, Args)]
 #[command(group(

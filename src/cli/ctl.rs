@@ -110,7 +110,9 @@ fn parse_base_url(base_url: &str) -> Result<(String, String), String> {
             ));
         }
         None => {
-            return Err(format!("--url must include http:// scheme (got {base_url:?})"));
+            return Err(format!(
+                "--url must include http:// scheme (got {base_url:?})"
+            ));
         }
     }
     let authority = uri
@@ -141,14 +143,17 @@ async fn send_request(
     path_and_query: &str,
     timeout: Duration,
 ) -> Result<(StatusCode, String), String> {
-    tokio::time::timeout(timeout, send_request_inner(socket, url, method, path_and_query))
-        .await
-        .map_err(|_| {
-            format!(
-                "request to daemon timed out after {}s",
-                timeout.as_secs_f64()
-            )
-        })?
+    tokio::time::timeout(
+        timeout,
+        send_request_inner(socket, url, method, path_and_query),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "request to daemon timed out after {}s",
+            timeout.as_secs_f64()
+        )
+    })?
 }
 
 async fn send_request_inner(
@@ -394,13 +399,9 @@ pub async fn run(args: CtlArgs) -> Result<(), String> {
             } else {
                 let default_path = Path::new(DEFAULT_UNIT_CONFIG);
                 if default_path.exists() {
-                    let cfg = Config::load_file(default_path, &CliOverrides::default())
-                        .map_err(|err| {
-                            format!(
-                                "failed to load config {}: {err}",
-                                default_path.display()
-                            )
-                        })?;
+                    let cfg = Config::load_file(default_path, &CliOverrides::default()).map_err(
+                        |err| format!("failed to load config {}: {err}", default_path.display()),
+                    )?;
                     cfg.executor.systemd.unit_template
                 } else {
                     DEFAULT_SYSTEMD_UNIT_TEMPLATE.to_owned()
