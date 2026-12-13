@@ -2,82 +2,95 @@
   "repos": [
     {
       "name": "alpha",
+      "hidden": false,
       "sync": {
-        "type": "shell_script",
-        "script": "/worker-script/rsync.sh",
+        "type": "command",
+        "enabled": true,
+        "script": "/opt/mirror-workers/bin/rsync",
+        "args": [
+          "--exclude",
+          "*/debug/*"
+        ],
         "interval": "1h",
-        "retry": 2,
+        "timeout": "4h",
+        "max_attempts": 2,
         "retry_interval": "30s",
+        "rlimit_mem": "2GiB",
         "source": "rsync://example.org/alpha/",
         "path": "/srv/mirror/alpha",
         "env": {
-          "delete_before": false,
-          "compress": false,
-          "use_ipv6": false,
-          "retries_hint": 3,
           "bwlimit_ratio": 0.75,
+          "compress": false,
+          "delete_before": false,
+          "extra_flag": true,
           "keep": 5,
           "origin_tag": "s3_tuned",
-          "extra_flag": true
+          "retries_hint": 3,
+          "use_ipv6": false
         }
       },
       "serve": {
         "mode": "rsync_gateway",
         "path": "/srv/mirror/alpha",
         "s3_bucket": "bucket-preset",
+        "target": null,
+        "proxy_to": null,
+        "strip_prefix": false,
+        "show_hidden": false,
         "no_redir_http": true,
+        "no_direct_serve": false,
+        "subdomain": null,
+        "unified": "",
         "extra_directives": [
           "header X-Layer gateway_override"
         ]
-      }
-    },
-    {
-      "name": "beta",
-      "sync": {
-        "type": "shell_script",
-        "script": "/worker-script/rsync.sh",
-        "interval": "2h",
-        "retry": 4,
-        "retry_interval": "1min",
-        "source": "rsync://example.org/beta/",
-        "path": "/srv/mirror/beta-sync",
-        "env": {
-          "delete_before": true,
-          "compress": false,
-          "use_ipv6": true,
-          "retries_hint": 3,
-          "bwlimit_ratio": 0.75,
-          "keep": 2,
-          "origin_tag": "rsync_base"
-        }
       },
-      "serve": {
-        "mode": "default",
-        "path": "/srv/mirror/beta-public",
-        "no_redir_http": true,
-        "extra_directives": [
-          "header X-Layer repo-beta",
-          "header X-Second two"
-        ]
+      "mirrorz": {
+        "publish": true,
+        "upstream": null,
+        "url": null,
+        "link_to": null
       }
     },
     {
-      "name": "gamma-external",
+      "name": "ext-redir",
+      "hidden": true,
       "sync": {
-        "type": "external"
+        "type": "external",
+        "enabled": true,
+        "script": null,
+        "args": [],
+        "interval": null,
+        "timeout": null,
+        "max_attempts": null,
+        "retry_interval": null,
+        "rlimit_mem": null,
+        "source": null,
+        "path": null,
+        "env": {}
       },
       "serve": {
         "mode": "redir",
-        "target": "https://upstream.example.org/gamma",
+        "path": null,
+        "s3_bucket": null,
+        "target": "https://upstream.example.org/ext",
+        "proxy_to": null,
+        "strip_prefix": false,
+        "show_hidden": false,
         "no_redir_http": false,
+        "no_direct_serve": false,
+        "subdomain": null,
+        "unified": "",
         "extra_directives": [
           "header X-Layer default",
           "header X-Drop-Me yes"
         ]
       },
       "mirrorz": {
-        "url": "/gamma",
-        "link_to": "gamma-upstream"
+        "publish": false,
+        "upstream": "https://upstream.example.org/",
+        "url": null,
+        "link_to": null
       }
     }
   ]

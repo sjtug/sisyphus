@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::{Args, ValueEnum};
+use clap::{ArgAction, Args, ValueEnum};
 use sisyphus_schema::config::{Backend, CliOverrides, Config, LogLevel};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
@@ -29,14 +29,15 @@ impl From<BackendArg> for Backend {
 
 #[derive(Debug, Clone, Default, Args)]
 pub struct ServeArgs {
-    /// Path to the canonical TOML configuration file.
+    /// Path(s) to canonical KDL configuration file(s); may be repeated to layer files in order.
     #[arg(
         short = 'c',
-        long = "conf",
-        visible_alias = "config",
-        value_name = "FILE"
+        long = "config",
+        visible_alias = "conf",
+        value_name = "FILE",
+        action = ArgAction::Append
     )]
-    pub config: Option<PathBuf>,
+    pub config: Vec<PathBuf>,
 
     /// Override checkpoint file path.
     #[arg(long = "checkpoint", value_name = "FILE")]
@@ -117,9 +118,10 @@ fn init_tracing(level: LogLevel) {
 }
 
 pub async fn run(args: ServeArgs) -> Result<(), String> {
-    let config_path = args
-        .config
-        .ok_or_else(|| "missing required configuration file (`-c <FILE>`)".to_owned())?;
+    if args.config.is_empty() {
+        return Err("missing required configuration file (`-c <FILE>`)".to_owned());
+    }
+    let config_paths = args.config;
 
     let log_level_override = match args.log_level.as_deref() {
         Some(raw) => Some(parse_log_level(raw)?),
@@ -139,13 +141,17 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
         admin_unix_socket: args.admin_unix_socket,
     };
 
-    let config = Config::load_file(&config_path, &overrides)
-        .map_err(|err| format!("failed to load config {}: {err}", config_path.display()))?;
+    let config = Config::load_files(&config_paths, &overrides)
+        .map_err(|err| format!("failed to load config: {err}"))?;
 
     init_tracing(config.log_level);
 
+    let config_display: Vec<String> = config_paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
     info!(
-        config = %config_path.display(),
+        configs = ?config_display,
         backend = ?config.executor.backend,
         workers = config.repos.len(),
         concurrent_limit = config.scheduler.concurrent_limit,
@@ -164,14 +170,14 @@ pub async fn run(args: ServeArgs) -> Result<(), String> {
                 let dbus = crate::systemd::dbus::DbusSystemdClient::connect_system()
                     .await
                     .map_err(|err| format!("failed to connect to systemd D-Bus: {err}"))?;
-                Manager::new_systemd(config, Some(config_path), overrides, Arc::new(dbus))?
+                Manager::new_systemd(config, config_paths, overrides, Arc::new(dbus))?
             }
             #[cfg(not(target_os = "linux"))]
             {
-                return Err("executor.backend = \"systemd\" is only supported on Linux".to_owned());
+                return Err("executor backend `systemd` is only supported on Linux".to_owned());
             }
         }
-        Backend::Local => Manager::new_local(config, Some(config_path), overrides),
+        Backend::Local => Manager::new_local(config, config_paths, overrides),
     };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

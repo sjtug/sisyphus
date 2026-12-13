@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::PathBuf;
 
 use pyo3::create_exception;
@@ -6,13 +5,13 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyNone, PyString};
 use serde_json::Value;
-use sisyphus_schema_core::Config;
+use sisyphus_schema_core::{CliOverrides, Config};
 
 create_exception!(
     sisyphus_schema,
     ConfigError,
     PyValueError,
-    "Raised when a canonical sisyphus TOML configuration fails parsing or validation."
+    "Raised when a canonical sisyphus KDL configuration fails parsing or validation."
 );
 
 fn json_to_py<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'py, PyAny>> {
@@ -59,35 +58,44 @@ fn config_to_py_dict<'py>(py: Python<'py>, config: &Config) -> PyResult<Bound<'p
         .map_err(|_| ConfigError::new_err("resolved config did not serialize to a mapping"))
 }
 
-/// Parse, validate, and resolve a canonical sisyphus TOML configuration string.
+fn map_config_err(err: sisyphus_schema_core::ConfigError) -> PyErr {
+    match err {
+        sisyphus_schema_core::ConfigError::Io { source, .. } => source.into(),
+        other => ConfigError::new_err(other.to_string()),
+    }
+}
+
+/// Parse, validate, and resolve a canonical sisyphus KDL configuration string.
 #[pyfunction]
 fn loads_config<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyDict>> {
-    let config =
-        Config::from_toml_str(text).map_err(|err| ConfigError::new_err(err.to_string()))?;
+    let config = Config::from_kdl_str(text).map_err(map_config_err)?;
     config_to_py_dict(py, &config)
 }
 
-/// Read, parse, validate, and resolve a canonical sisyphus TOML configuration file.
+/// Read, parse, validate, and resolve a single canonical sisyphus KDL configuration file.
 #[pyfunction]
 fn load_config(py: Python<'_>, path: PathBuf) -> PyResult<Bound<'_, PyDict>> {
-    let bytes = fs::read(&path)?;
-    let text = String::from_utf8(bytes).map_err(|err| {
-        ConfigError::new_err(format!(
-            "config file {} is not valid UTF-8: {err}",
-            path.display()
-        ))
-    })?;
-    let config = Config::from_toml_str(&text)
-        .map_err(|err| ConfigError::new_err(format!("{}: {err}", path.display())))?;
+    let config = Config::load_file(&path, &CliOverrides::default()).map_err(map_config_err)?;
     config_to_py_dict(py, &config)
 }
 
-/// Python bindings for the canonical sisyphus TOML configuration schema loader.
+/// Read, parse, layer, validate, and resolve an ordered sequence of sisyphus KDL files.
+#[pyfunction]
+fn load_configs(py: Python<'_>, paths: Vec<PathBuf>) -> PyResult<Bound<'_, PyDict>> {
+    let config = Config::load_files(&paths, &CliOverrides::default()).map_err(map_config_err)?;
+    config_to_py_dict(py, &config)
+}
+
+/// Python bindings for the canonical sisyphus KDL configuration schema loader.
 #[pymodule]
 fn sisyphus_schema(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ConfigError", m.py().get_type::<ConfigError>())?;
     m.add_function(wrap_pyfunction!(load_config, m)?)?;
+    m.add_function(wrap_pyfunction!(load_configs, m)?)?;
     m.add_function(wrap_pyfunction!(loads_config, m)?)?;
-    m.add("__all__", ["ConfigError", "load_config", "loads_config"])?;
+    m.add(
+        "__all__",
+        ["ConfigError", "load_config", "load_configs", "loads_config"],
+    )?;
     Ok(())
 }

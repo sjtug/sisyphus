@@ -1,0 +1,40 @@
+log-level info
+scheduler poll-interval="10s" concurrent-limit=4
+
+defaults {
+    sync max-attempts=5 retry-interval="1min" {
+        env delete_before=#true compress=#true retries_hint=3 bwlimit_ratio=0.75 origin_tag="default"
+    }
+    serve default no-redir-http=#false {
+        extra-directives #"header X-Layer default"# #"header X-Drop-Me yes"#
+    }
+}
+
+template "rsync-base" {
+    param "source"
+    sync script="/opt/mirror-workers/bin/rsync" interval="1h" max-attempts=4 source="{source}" path="/srv/mirror/{name}" {
+        env compress=#false use_ipv6=#true keep=2 origin_tag="rsync_base"
+    }
+}
+
+template "s3-tuned" extends="rsync-base" {
+    sync max-attempts=2 retry-interval="30s" timeout="4h" rlimit-mem="2GiB" {
+        env use_ipv6=#false keep=5 origin_tag="s3_tuned"
+    }
+    serve rsync-gateway s3-bucket="bucket-preset" no-redir-http=#true {
+        extra-directives #"header X-Layer gateway_override"#
+    }
+}
+
+(s3-tuned)repo "alpha" source="rsync://example.org/alpha/" {
+    sync {
+        args "--exclude" "*/debug/*"
+        env delete_before=#false extra_flag=#true
+    }
+}
+
+repo "ext-redir" hidden=#true {
+    sync external
+    serve redir target="https://upstream.example.org/ext"
+    mirrorz publish=#false upstream="https://upstream.example.org/"
+}

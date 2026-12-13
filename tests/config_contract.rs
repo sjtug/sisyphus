@@ -36,11 +36,11 @@ fn compare(path: &str, expected: &Value, actual: &Value, mismatches: &mut Vec<St
 #[test]
 fn valid_overlay_matches_expected() {
     let dir = fixtures_dir();
-    let raw_toml = fs::read_to_string(dir.join("valid-overlay.toml")).expect("read valid fixture");
+    let raw_kdl = fs::read_to_string(dir.join("valid-overlay.kdl")).expect("read valid fixture");
     let raw_expected =
         fs::read_to_string(dir.join("valid-overlay.expected.json")).expect("read expected JSON");
 
-    let config = Config::from_toml_str(&raw_toml).expect("valid-overlay.toml should parse");
+    let config = Config::from_kdl_str(&raw_kdl).expect("valid-overlay.kdl should parse");
     let expected: Value = serde_json::from_str(&raw_expected).expect("parse expected JSON");
     let expected_repos = expected.get("repos").expect("missing top-level `repos`");
     let actual_repos = serde_json::to_value(&config.repos).expect("serialize config.repos");
@@ -49,7 +49,7 @@ fn valid_overlay_matches_expected() {
     compare("$.repos", expected_repos, &actual_repos, &mut mismatches);
     assert!(
         mismatches.is_empty(),
-        "valid-overlay.toml mismatches:\n  - {}",
+        "valid-overlay.kdl mismatches:\n  - {}",
         mismatches.join("\n  - ")
     );
 }
@@ -62,16 +62,16 @@ fn invalid_fixtures_are_rejected() {
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("invalid") && n.ends_with(".toml"))
+                .is_some_and(|n| n.starts_with("invalid") && n.ends_with(".kdl"))
         })
         .collect();
     paths.sort();
-    assert!(!paths.is_empty(), "no invalid*.toml fixtures found");
+    assert!(!paths.is_empty(), "no invalid*.kdl fixtures found");
 
     for path in paths {
         let raw = fs::read_to_string(&path).expect("read invalid fixture");
         assert!(
-            Config::from_toml_str(&raw).is_err(),
+            Config::from_kdl_str(&raw).is_err(),
             "{} should be rejected",
             path.display()
         );
@@ -81,9 +81,9 @@ fn invalid_fixtures_are_rejected() {
 #[test]
 fn example_config_parses_cleanly() {
     let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/sisyphus-schema/config.example.toml");
-    let raw = fs::read_to_string(&path).expect("read crates/sisyphus-schema/config.example.toml");
-    let cfg = Config::from_toml_str(&raw).expect("config.example.toml should parse");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/sisyphus-schema/config.example.kdl");
+    let raw = fs::read_to_string(&path).expect("read crates/sisyphus-schema/config.example.kdl");
+    let cfg = Config::from_kdl_str(&raw).expect("config.example.kdl should parse");
     assert_eq!(cfg.scheduler.poll_interval.to_string(), "10s");
     assert_eq!(cfg.metrics.listen, vec![":8081"]);
     assert_eq!(cfg.api.public.listen, vec!["172.31.0.1:7001"]);
@@ -100,5 +100,9 @@ fn example_config_parses_cleanly() {
     assert_eq!(
         rsync_repo.sync.retry_interval.map(|t| t.to_string()),
         Some("1min".to_owned())
+    );
+    assert_eq!(
+        rsync_repo.sync.args,
+        vec!["--delay-updates", "--exclude", "*/debug/*"]
     );
 }

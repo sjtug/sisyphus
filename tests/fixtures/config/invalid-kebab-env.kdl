@@ -1,0 +1,1 @@
+repo "a" { sync script="/bin/true" interval="1h" { env use-proxy=#true } }

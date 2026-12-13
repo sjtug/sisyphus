@@ -1,19 +1,24 @@
+use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use clap::{Args, Subcommand};
+use clap::{ArgAction, Args, Subcommand};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
-use hyper::{Method, Request, StatusCode};
+use hyper::{Method, Request, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
-use sisyphus_schema::config::{CliOverrides, Config, DEFAULT_SYSTEMD_UNIT_TEMPLATE};
+use sisyphus_schema::config::{
+    CliOverrides, Config, DEFAULT_SYSTEMD_UNIT_TEMPLATE, parse_time_span,
+};
 
 use crate::manager::{ManagerDetail, ReloadSummary, WorkerDetail};
 use crate::systemd::{Outcome, unit_name};
 
 const DEFAULT_UNIX_SOCKET: &str = "/run/sisyphus/sisyphus.sock";
-const DEFAULT_UNIT_CONFIG: &str = "/etc/sisyphus/config.toml";
+const DEFAULT_UNIT_CONFIG: &str = "/etc/sisyphus/runtime.kdl";
+const DEFAULT_CTL_TIMEOUT: &str = "15s";
 
 #[derive(Debug, Args)]
 pub struct CtlArgs {
@@ -24,6 +29,10 @@ pub struct CtlArgs {
     /// Optional HTTP base URL (e.g. `http://127.0.0.1:7001`) instead of Unix socket.
     #[arg(long = "url", value_name = "URL")]
     pub url: Option<String>,
+
+    /// Total connect + request/response timeout (e.g. `15s`, `1min`).
+    #[arg(long = "timeout", default_value = DEFAULT_CTL_TIMEOUT, value_name = "DURATION")]
+    pub timeout: String,
 
     #[command(subcommand)]
     pub command: CtlCommand,
@@ -64,9 +73,15 @@ pub enum CtlCommand {
     /// Print the systemd service unit name for a repository (offline, no daemon required).
     Unit {
         worker: String,
-        /// Optional TOML config file to read `executor.systemd.unit_template` from.
-        #[arg(short = 'c', long = "config", default_value = DEFAULT_UNIT_CONFIG, value_name = "FILE")]
-        config: PathBuf,
+        /// Optional KDL config file(s) to read `executor.unit-template` from (defaults to `/etc/sisyphus/runtime.kdl` if present).
+        #[arg(
+            short = 'c',
+            long = "config",
+            visible_alias = "conf",
+            value_name = "FILE",
+            action = ArgAction::Append
+        )]
+        config: Vec<PathBuf>,
     },
 }
 
@@ -83,20 +98,70 @@ fn percent_encode_query(input: &str) -> String {
     out
 }
 
+fn parse_base_url(base_url: &str) -> Result<(String, String), String> {
+    let uri: Uri = base_url
+        .parse()
+        .map_err(|err| format!("invalid --url {base_url:?}: {err}"))?;
+    match uri.scheme_str() {
+        Some("http") => {}
+        Some(other) => {
+            return Err(format!(
+                "unsupported scheme {other:?} in --url {base_url:?} (only http:// is supported)"
+            ));
+        }
+        None => {
+            return Err(format!("--url must include http:// scheme (got {base_url:?})"));
+        }
+    }
+    let authority = uri
+        .authority()
+        .ok_or_else(|| format!("--url is missing host/authority (got {base_url:?})"))?;
+    if let Some(pq) = uri.path_and_query()
+        && pq.as_str() != "/"
+        && !pq.as_str().is_empty()
+    {
+        return Err(format!(
+            "--url must be a base origin without path or query (got {base_url:?})"
+        ));
+    }
+    let host = authority.host();
+    let port = authority.port_u16().unwrap_or(80);
+    let dial_addr = if host.starts_with('[') || !host.contains(':') {
+        format!("{host}:{port}")
+    } else {
+        format!("[{host}]:{port}")
+    };
+    Ok((dial_addr, authority.as_str().to_owned()))
+}
+
 async fn send_request(
+    socket: &Path,
+    url: Option<&str>,
+    method: Method,
+    path_and_query: &str,
+    timeout: Duration,
+) -> Result<(StatusCode, String), String> {
+    tokio::time::timeout(timeout, send_request_inner(socket, url, method, path_and_query))
+        .await
+        .map_err(|_| {
+            format!(
+                "request to daemon timed out after {}s",
+                timeout.as_secs_f64()
+            )
+        })?
+}
+
+async fn send_request_inner(
     socket: &Path,
     url: Option<&str>,
     method: Method,
     path_and_query: &str,
 ) -> Result<(StatusCode, String), String> {
     if let Some(base_url) = url {
-        let stripped = base_url
-            .strip_prefix("http://")
-            .ok_or_else(|| format!("--url must start with http:// (got {base_url:?})"))?;
-        let host_port = stripped.trim_end_matches('/');
-        let stream = tokio::net::TcpStream::connect(host_port)
+        let (dial_addr, host_header) = parse_base_url(base_url)?;
+        let stream = tokio::net::TcpStream::connect(&dial_addr)
             .await
-            .map_err(|err| format!("failed to connect to {host_port}: {err}"))?;
+            .map_err(|err| format!("failed to connect to {dial_addr}: {err}"))?;
         let io = TokioIo::new(stream);
         let (mut sender, conn) = http1::handshake(io)
             .await
@@ -108,7 +173,7 @@ async fn send_request(
         let req = Request::builder()
             .method(method)
             .uri(path_and_query)
-            .header("host", host_port)
+            .header("host", host_header)
             .body(Empty::<Bytes>::new())
             .map_err(|err| format!("failed to build request: {err}"))?;
 
@@ -132,10 +197,17 @@ async fn send_request(
         let stream = tokio::net::UnixStream::connect(socket)
             .await
             .map_err(|err| {
-                format!(
-                    "failed to connect to Unix socket {}: {err}",
-                    socket.display()
-                )
+                if err.kind() == io::ErrorKind::PermissionDenied {
+                    format!(
+                        "failed to connect to Unix socket {}: {err} (hint: socket is root-only 0600; try running with sudo)",
+                        socket.display()
+                    )
+                } else {
+                    format!(
+                        "failed to connect to Unix socket {}: {err}",
+                        socket.display()
+                    )
+                }
             })?;
         let io = TokioIo::new(stream);
         let (mut sender, conn) = http1::handshake(io)
@@ -306,15 +378,33 @@ fn print_single_worker(w: &WorkerDetail) {
 }
 
 pub async fn run(args: CtlArgs) -> Result<(), String> {
+    let timeout_span = parse_time_span(&args.timeout)
+        .map_err(|err| format!("invalid --timeout {:?}: {err}", args.timeout))?;
+    if timeout_span.is_zero() {
+        return Err("--timeout must be > 0".to_owned());
+    }
+    let timeout = timeout_span.as_duration();
     let url = args.url.as_deref();
     match args.command {
         CtlCommand::Unit { worker, config } => {
-            let template = if config.exists() {
-                let cfg = Config::load_file(&config, &CliOverrides::default())
-                    .map_err(|err| format!("failed to load config {}: {err}", config.display()))?;
+            let template = if !config.is_empty() {
+                let cfg = Config::load_files(&config, &CliOverrides::default())
+                    .map_err(|err| format!("failed to load config: {err}"))?;
                 cfg.executor.systemd.unit_template
             } else {
-                DEFAULT_SYSTEMD_UNIT_TEMPLATE.to_owned()
+                let default_path = Path::new(DEFAULT_UNIT_CONFIG);
+                if default_path.exists() {
+                    let cfg = Config::load_file(default_path, &CliOverrides::default())
+                        .map_err(|err| {
+                            format!(
+                                "failed to load config {}: {err}",
+                                default_path.display()
+                            )
+                        })?;
+                    cfg.executor.systemd.unit_template
+                } else {
+                    DEFAULT_SYSTEMD_UNIT_TEMPLATE.to_owned()
+                }
             };
             let unit = unit_name(&template, &worker).map_err(|e| e.to_string())?;
             println!("{unit}");
@@ -326,6 +416,7 @@ pub async fn run(args: CtlArgs) -> Result<(), String> {
                 url,
                 Method::GET,
                 "/sisyphus/v1/admin/manager/detail",
+                timeout,
             )
             .await?;
             let body = ensure_success(status, body)?;
@@ -346,7 +437,8 @@ pub async fn run(args: CtlArgs) -> Result<(), String> {
                 "/sisyphus/v1/admin/worker?name={}",
                 percent_encode_query(&name)
             );
-            let (status, body) = send_request(&args.socket, url, Method::GET, &path).await?;
+            let (status, body) =
+                send_request(&args.socket, url, Method::GET, &path, timeout).await?;
             let body = ensure_success(status, body)?;
             if json {
                 println!("{body}");
@@ -363,7 +455,8 @@ pub async fn run(args: CtlArgs) -> Result<(), String> {
                 percent_encode_query(&worker),
                 force
             );
-            let (status, body) = send_request(&args.socket, url, Method::POST, &path).await?;
+            let (status, body) =
+                send_request(&args.socket, url, Method::POST, &path, timeout).await?;
             let body = ensure_success(status, body)?;
             let detail: WorkerDetail =
                 serde_json::from_str(&body).map_err(|e| format!("invalid JSON: {e}"))?;
@@ -375,7 +468,8 @@ pub async fn run(args: CtlArgs) -> Result<(), String> {
                 "/sisyphus/v1/admin/worker/stop?name={}",
                 percent_encode_query(&worker)
             );
-            let (status, body) = send_request(&args.socket, url, Method::POST, &path).await?;
+            let (status, body) =
+                send_request(&args.socket, url, Method::POST, &path, timeout).await?;
             let body = ensure_success(status, body)?;
             let detail: WorkerDetail =
                 serde_json::from_str(&body).map_err(|e| format!("invalid JSON: {e}"))?;
@@ -388,7 +482,8 @@ pub async fn run(args: CtlArgs) -> Result<(), String> {
                 percent_encode_query(&worker),
                 force
             );
-            let (status, body) = send_request(&args.socket, url, Method::POST, &path).await?;
+            let (status, body) =
+                send_request(&args.socket, url, Method::POST, &path, timeout).await?;
             let body = ensure_success(status, body)?;
             let detail: WorkerDetail =
                 serde_json::from_str(&body).map_err(|e| format!("invalid JSON: {e}"))?;
@@ -401,6 +496,7 @@ pub async fn run(args: CtlArgs) -> Result<(), String> {
                 url,
                 Method::POST,
                 "/sisyphus/v1/admin/manager/reload",
+                timeout,
             )
             .await?;
             let body = ensure_success(status, body)?;
@@ -421,6 +517,7 @@ pub async fn run(args: CtlArgs) -> Result<(), String> {
                 url,
                 Method::POST,
                 "/sisyphus/v1/admin/manager/stop",
+                timeout,
             )
             .await?;
             let _ = ensure_success(status, body)?;
@@ -433,11 +530,36 @@ pub async fn run(args: CtlArgs) -> Result<(), String> {
                 url,
                 Method::POST,
                 "/sisyphus/v1/admin/manager/start",
+                timeout,
             )
             .await?;
             let _ = ensure_success(status, body)?;
             println!("manager resumed");
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_base_url;
+
+    #[test]
+    fn parses_valid_and_invalid_base_urls() {
+        assert_eq!(
+            parse_base_url("http://127.0.0.1:7001").unwrap(),
+            ("127.0.0.1:7001".to_owned(), "127.0.0.1:7001".to_owned())
+        );
+        assert_eq!(
+            parse_base_url("http://localhost/").unwrap(),
+            ("localhost:80".to_owned(), "localhost".to_owned())
+        );
+        assert_eq!(
+            parse_base_url("http://[::1]:7001").unwrap(),
+            ("[::1]:7001".to_owned(), "[::1]:7001".to_owned())
+        );
+        assert!(parse_base_url("https://127.0.0.1:7001").is_err());
+        assert!(parse_base_url("127.0.0.1:7001").is_err());
+        assert!(parse_base_url("http://127.0.0.1:7001/extra").is_err());
     }
 }
