@@ -3,16 +3,17 @@ use std::thread;
 
 use lsp_server::{Connection, Message, Notification, Request, RequestId};
 use lsp_types::notification::{
-    DidChangeTextDocument, DidOpenTextDocument, Exit, Notification as _, PublishDiagnostics,
+    DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, Exit, Notification as _,
+    PublishDiagnostics,
 };
 use lsp_types::request::{
     Completion, DocumentSymbolRequest, GotoDefinition, HoverRequest, InlayHintRequest, Shutdown,
 };
 use lsp_types::{
-    CompletionParams, CompletionResponse, DidChangeTextDocumentParams, DidOpenTextDocumentParams,
-    DocumentSymbolParams, DocumentSymbolResponse, GotoDefinitionParams, GotoDefinitionResponse,
-    Hover, HoverContents, HoverParams, InitializeParams, InlayHint, InlayHintLabel,
-    InlayHintParams, MarkupContent, Position, PublishDiagnosticsParams, Range,
+    CompletionParams, CompletionResponse, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
+    DidOpenTextDocumentParams, DocumentSymbolParams, DocumentSymbolResponse, GotoDefinitionParams,
+    GotoDefinitionResponse, Hover, HoverContents, HoverParams, InitializeParams, InlayHint,
+    InlayHintLabel, InlayHintParams, MarkupContent, Position, PublishDiagnosticsParams, Range,
     TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
     TextDocumentPositionParams, Uri, VersionedTextDocumentIdentifier, WorkspaceFolder,
 };
@@ -159,9 +160,33 @@ impl Harness {
         }
     }
 
+    fn open(&self, uri: &Uri, text: &str) -> PublishDiagnosticsParams {
+        self.send_notif::<DidOpenTextDocument>(DidOpenTextDocumentParams {
+            text_document: TextDocumentItem {
+                uri: uri.clone(),
+                language_id: "kdl".to_owned(),
+                version: 1,
+                text: text.to_owned(),
+            },
+        });
+        self.recv_diagnostics(uri)
+    }
+
+    fn close(&self, uri: &Uri) {
+        self.send_notif::<DidCloseTextDocument>(DidCloseTextDocumentParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+        });
+        assert!(self.recv_diagnostics(uri).diagnostics.is_empty());
+    }
+
     fn recv_diagnostics(&self, target_uri: &Uri) -> PublishDiagnosticsParams {
         loop {
-            match self.client.receiver.recv().unwrap() {
+            match self
+                .client
+                .receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+            {
                 Message::Notification(n) if n.method == PublishDiagnostics::METHOD => {
                     let params: PublishDiagnosticsParams =
                         serde_json::from_value(n.params).unwrap();
@@ -187,6 +212,53 @@ fn pos_of(text: &str, needle: &str) -> Position {
     let idx = LineIndex::new(text);
     let off = text.find(needle).expect("needle not found");
     idx.position(text, off + 1)
+}
+
+#[test]
+fn opening_and_closing_unsaved_templates_refreshes_catalog_and_clears_diagnostics() {
+    let h = Harness::new();
+    fs::remove_file(h._tmp.path().join("sisyphus/templates.kdl")).unwrap();
+    let catalog = r#"(new-template)repo "demo""#;
+    let before = h.open(&h.catalog_uri, catalog);
+    assert!(before.diagnostics[0].message.contains("unknown template"));
+
+    let templates = "scheduler concurrent-limit=0\ntemplate new-template { sync external }";
+    let opened = h.open(&h.templates_uri, templates);
+    assert_eq!(opened.diagnostics.len(), 1);
+    assert!(opened.diagnostics[0].message.contains("concurrent-limit"));
+    assert!(h.recv_diagnostics(&h.catalog_uri).diagnostics.is_empty());
+
+    h.close(&h.templates_uri);
+    let after = h.recv_diagnostics(&h.catalog_uri);
+    assert_eq!(after.diagnostics, before.diagnostics);
+    h.shutdown();
+}
+
+#[test]
+fn worker_script_definition_in_shared_and_inline_templates() {
+    let mut h = Harness::new();
+    for (uri, text) in [
+        (h.templates_uri.clone(), SAMPLE_TEMPLATES),
+        (
+            h.catalog_uri.clone(),
+            r#"template "inline" { sync script="/opt/mirror-workers/bin/rsync" interval="1h" }"#,
+        ),
+    ] {
+        assert!(h.open(&uri, text).diagnostics.is_empty());
+        let def = h.send_req::<GotoDefinition>(GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: pos_of(text, "bin/rsync"),
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        });
+        let Some(GotoDefinitionResponse::Scalar(loc)) = def else {
+            panic!("expected worker script definition");
+        };
+        assert_eq!(loc.uri, h.worker_rsync_uri);
+    }
+    h.shutdown();
 }
 
 #[test]
@@ -487,6 +559,10 @@ fn end_to_end_inlay_hints_hover_definition_completion_symbols_and_diagnostics() 
         "expected catalog diagnostic after renaming ftp-redir in open templates.kdl, got: {:?}",
         refreshed_diags.diagnostics
     );
+
+    // Discarding the edit must immediately restore the on-disk template.
+    h.close(&h.templates_uri);
+    assert!(h.recv_diagnostics(&h.catalog_uri).diagnostics.is_empty());
 
     h.shutdown();
 }

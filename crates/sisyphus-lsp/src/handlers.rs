@@ -574,16 +574,10 @@ pub fn compute_definition(
             return location_for(sources, target_repo.source_id, target_repo.name_span)
                 .map(GotoDefinitionResponse::Scalar);
         }
-        if let Some((script_path, script_span)) = &repo.sync_script
-            && script_span.contains(offset)
-            && let Some(rel) = script_path.strip_prefix("/opt/mirror-workers/")
-            && let Some(local) = resolve_worker_script(rel, active.path.as_deref(), workspace_roots)
-            && let Some(uri) = path_to_uri(&local)
+        if let Some((path, span)) = &repo.sync_script
+            && span.contains(offset)
         {
-            return Some(GotoDefinitionResponse::Scalar(Location {
-                uri,
-                range: Range::new(Position::new(0, 0), Position::new(0, 0)),
-            }));
+            return worker_definition(path, active, workspace_roots);
         }
     }
 
@@ -598,9 +592,27 @@ pub fn compute_definition(
             return location_for(sources, parent.source_id, parent.name_span)
                 .map(GotoDefinitionResponse::Scalar);
         }
+        if let Some((path, span)) = &tpl.sync_script
+            && span.contains(offset)
+        {
+            return worker_definition(path, active, workspace_roots);
+        }
     }
 
     None
+}
+
+fn worker_definition(
+    path: &str,
+    active: &AnalyzedSource,
+    workspace_roots: &[PathBuf],
+) -> Option<GotoDefinitionResponse> {
+    let rel = path.strip_prefix("/opt/mirror-workers/")?;
+    let local = resolve_worker_script(rel, active.path.as_deref(), workspace_roots)?;
+    Some(GotoDefinitionResponse::Scalar(Location {
+        uri: path_to_uri(&local)?,
+        range: Range::default(),
+    }))
 }
 
 fn location_for(sources: &[AnalyzedSource], source_id: usize, span: ByteSpan) -> Option<Location> {

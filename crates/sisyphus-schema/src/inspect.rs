@@ -15,7 +15,7 @@ use crate::config::template::{
     ResolvedTemplateChain, resolve_template_chains, substitute_template_str,
 };
 use crate::config::{
-    Backend, ConfigError, DEFAULT_SYSTEMD_UNIT_TEMPLATE, ResolvedRepo, reject_nul, resolve_repo,
+    CliOverrides, ResolvedRepo, reject_nul, resolve_repo, resolve_runtime, runtime_errors,
     validate_raw_mirrorz_layer, validate_raw_serve_layer, validate_raw_sync_layer,
 };
 
@@ -80,6 +80,7 @@ pub struct TemplateInfo {
     pub node_span: ByteSpan,
     pub name_span: ByteSpan,
     pub extends: Option<(String, ByteSpan)>,
+    pub sync_script: Option<(String, ByteSpan)>,
     pub own_params: Vec<ParamInfo>,
     /// Inherited + own parameters in declaration order (root -> leaf).
     pub effective_params: IndexMap<String, Option<String>>,
@@ -166,28 +167,6 @@ fn token_span_at(text: &str, offset: usize) -> ByteSpan {
         end = start + ch.len_utf8();
     }
     ByteSpan { start, end }
-}
-
-/// Parses `"source_name:LINE:COL"` from `ConfigError::Schema::path` into a byte span.
-fn span_from_schema_error(
-    sources: &[SourceInput<'_>],
-    fallback_source_id: usize,
-    fallback_span: ByteSpan,
-    err: &ConfigError,
-) -> (usize, ByteSpan) {
-    if let ConfigError::Schema { path, .. } = err {
-        // Parse trailing `:LINE:COL`
-        let mut parts = path.rsplitn(3, ':');
-        if let (Some(col_s), Some(line_s), Some(src_name)) =
-            (parts.next(), parts.next(), parts.next())
-            && let (Ok(line1), Ok(col1)) = (line_s.parse::<usize>(), col_s.parse::<usize>())
-            && let Some(src) = sources.iter().find(|s| s.name == src_name)
-        {
-            let off = offset_for_line_col(src.text, line1, col1);
-            return (src.id, token_span_at(src.text, off));
-        }
-    }
-    (fallback_source_id, fallback_span)
 }
 
 fn entry_scalar_string(val: &KdlValue) -> Option<String> {
@@ -292,11 +271,21 @@ fn extract_template_ast(source: &SourceInput<'_>, node: &KdlNode) -> Option<Temp
         node_span,
         name_span,
         extends,
+        sync_script: extract_sync_script(node, text.len()),
         own_params,
         effective_params: IndexMap::new(),
         extends_chain: Vec::new(),
         raw_snippet,
     })
+}
+
+fn extract_sync_script(node: &KdlNode, text_len: usize) -> Option<(String, ByteSpan)> {
+    let entry = node.children()?.get("sync")?.entry("script")?;
+    let span = entry.span();
+    Some((
+        entry.value().as_string()?.to_owned(),
+        ByteSpan::from_offset_len(span.offset(), span.len(), text_len),
+    ))
 }
 
 fn extract_repo_ast(source: &SourceInput<'_>, node: &KdlNode) -> Option<RepoInfo> {
@@ -345,7 +334,7 @@ fn extract_repo_ast(source: &SourceInput<'_>, node: &KdlNode) -> Option<RepoInfo
         }
     }
 
-    let mut sync_script = None;
+    let sync_script = extract_sync_script(node, text.len());
     let mut has_explicit_sync_timeout = false;
     let mut has_explicit_sync_path = false;
     let mut has_explicit_serve_mode = false;
@@ -359,18 +348,6 @@ fn extract_repo_ast(source: &SourceInput<'_>, node: &KdlNode) -> Option<RepoInfo
                 "sync" => {
                     for entry in child.entries() {
                         match entry.name().map(|n| n.value()) {
-                            Some("script") => {
-                                if let Some(s) = entry.value().as_string() {
-                                    sync_script = Some((
-                                        s.to_owned(),
-                                        ByteSpan::from_offset_len(
-                                            entry.span().offset(),
-                                            entry.span().len(),
-                                            text.len(),
-                                        ),
-                                    ));
-                                }
-                            }
                             Some("timeout") => has_explicit_sync_timeout = true,
                             Some("path") => has_explicit_sync_path = true,
                             _ => {}
@@ -428,12 +405,46 @@ fn extract_repo_ast(source: &SourceInput<'_>, node: &KdlNode) -> Option<RepoInfo
     })
 }
 
+/// Track the last declaration of each runtime field across layered files.
+fn record_runtime_spans(
+    source: &SourceInput<'_>,
+    node: &KdlNode,
+    field: &str,
+    spans: &mut HashMap<String, (usize, ByteSpan)>,
+) {
+    let location = |offset, len| {
+        (
+            source.id,
+            ByteSpan::from_offset_len(offset, len, source.text.len()),
+        )
+    };
+    spans.insert(
+        field.to_owned(),
+        location(node.span().offset(), node.span().len()),
+    );
+    for entry in node.entries() {
+        if let Some(name) = entry.name() {
+            spans.insert(
+                format!("{field}.{}", name.value()),
+                location(entry.span().offset(), entry.span().len()),
+            );
+        }
+    }
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            let key = format!("{field}.{}", child.name().value());
+            record_runtime_spans(source, child, &key, spans);
+        }
+    }
+}
+
 /// Analyzes one or more layered KDL sources (e.g. `[templates.kdl, config.kdl]`),
 /// collecting syntax/schema diagnostics, template chains, AST spans, and per-repo
 /// resolved configs in a single resilient pass.
 pub fn analyze_sources(sources: &[SourceInput<'_>]) -> WorkspaceAnalysis {
     let mut analysis = WorkspaceAnalysis::default();
     let mut raw = RawConfig::default();
+    let mut runtime_spans = HashMap::new();
 
     // 1. Parse each source document node-by-node, capturing syntax & schema errors
     //    without aborting remaining valid nodes.
@@ -473,11 +484,6 @@ pub fn analyze_sources(sources: &[SourceInput<'_>]) -> WorkspaceAnalysis {
 
         let mut seen = FileSeenFlags::default();
         for node in doc.nodes() {
-            let node_span = ByteSpan::from_offset_len(
-                node.span().offset(),
-                node.span().len(),
-                source.text.len(),
-            );
             // Capture AST span info even if semantic parse fails partway.
             let mut extracted_tpl = None;
             let mut extracted_repo = None;
@@ -490,14 +496,17 @@ pub fn analyze_sources(sources: &[SourceInput<'_>]) -> WorkspaceAnalysis {
             if let Err(err) =
                 parse_top_level_node(source.name, source.text, node, &mut seen, &mut raw)
             {
-                let (diag_src, diag_span) =
-                    span_from_schema_error(sources, source.id, node_span, &err);
                 analysis.diagnostics.push(SchemaDiagnostic {
-                    source_id: diag_src,
-                    span: diag_span,
+                    source_id: source.id,
+                    span: token_span_at(source.text, err.offset),
                     severity: DiagnosticSeverity::Error,
-                    message: err.to_string(),
+                    message: err.error.to_string(),
                 });
+            } else if matches!(
+                node.name().value(),
+                "scheduler" | "executor" | "metrics" | "api"
+            ) {
+                record_runtime_spans(source, node, node.name().value(), &mut runtime_spans);
             }
 
             if let Some(tpl_info) = extracted_tpl
@@ -513,7 +522,22 @@ pub fn analyze_sources(sources: &[SourceInput<'_>]) -> WorkspaceAnalysis {
         }
     }
 
-    // 2. Validate defaults layer.
+    // 2. Validate the merged runtime and defaults without blocking catalog resolution.
+    let runtime = resolve_runtime(raw.runtime, &CliOverrides::default());
+    for (field, err) in runtime_errors(&runtime) {
+        let (source_id, span) = runtime_spans
+            .get(field)
+            // A missing checkpoint is required by the systemd executor declaration.
+            .or_else(|| runtime_spans.get("executor"))
+            .copied()
+            .unwrap_or_else(|| (sources.last().map_or(0, |s| s.id), ByteSpan::default()));
+        analysis.diagnostics.push(SchemaDiagnostic {
+            source_id,
+            span,
+            severity: DiagnosticSeverity::Error,
+            message: err.to_string(),
+        });
+    }
     for res in [
         validate_raw_sync_layer("defaults.sync", &raw.defaults.sync, false),
         validate_raw_serve_layer("defaults.serve", &raw.defaults.serve),
@@ -575,13 +599,6 @@ pub fn analyze_sources(sources: &[SourceInput<'_>]) -> WorkspaceAnalysis {
     }
 
     // 4. Resolve each repo independently so one invalid repo leaves all others resolved.
-    let backend = raw.executor.backend.unwrap_or(Backend::Local);
-    let unit_template = raw
-        .executor
-        .systemd
-        .unit_template
-        .as_deref()
-        .unwrap_or(DEFAULT_SYSTEMD_UNIT_TEMPLATE);
     let mut declared_storage_paths = Vec::new();
 
     for (repo_name, repo_raw) in raw.repos {
@@ -623,8 +640,8 @@ pub fn analyze_sources(sources: &[SourceInput<'_>]) -> WorkspaceAnalysis {
             &raw.defaults.mirrorz,
             &raw.templates,
             &template_chains,
-            backend,
-            unit_template,
+            runtime.executor.backend,
+            &runtime.executor.systemd.unit_template,
             &mut declared_storage_paths,
         ) {
             Ok(resolved) => {
@@ -762,6 +779,83 @@ fn resolve_templates_individually(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_diagnostics_match_cli_and_leave_repos_resolved() {
+        for (text, field) in [
+            ("scheduler concurrent-limit=0", "concurrent-limit=0"),
+            (r#"scheduler poll-interval="0s""#, r#"poll-interval="0s""#),
+            (r#"metrics listen="""#, r#"listen="""#),
+            (r#"api { admin unix-socket="" }"#, r#"unix-socket="""#),
+            (r#"executor slice="bad""#, r#"slice="bad""#),
+            (
+                r#"executor systemd runs-dir="/runs""#,
+                r#"executor systemd runs-dir="/runs""#,
+            ),
+        ] {
+            let err = crate::Config::from_kdl_str(text).unwrap_err();
+            let analysis = analyze_sources(&[
+                SourceInput {
+                    id: 42,
+                    name: "runtime.kdl",
+                    text,
+                },
+                SourceInput {
+                    id: 5,
+                    name: "config.kdl",
+                    text: r#"repo "demo" { sync external }"#,
+                },
+            ]);
+            assert!(analysis.repos["demo"].resolved.is_some());
+            assert_eq!(analysis.diagnostics.len(), 1, "{text}");
+            let diag = &analysis.diagnostics[0];
+            assert_eq!(diag.source_id, 42);
+            assert_eq!(diag.message, err.to_string());
+            assert_eq!(&text[diag.span.start..diag.span.end], field);
+        }
+    }
+
+    #[test]
+    fn runtime_validation_uses_effective_layered_values() {
+        let analysis = analyze_sources(&[
+            SourceInput {
+                id: 0,
+                name: "runtime.kdl",
+                text: "scheduler concurrent-limit=0\nexecutor systemd",
+            },
+            SourceInput {
+                id: 1,
+                name: "config.kdl",
+                text: r#"scheduler concurrent-limit=2 checkpoint="/checkpoint""#,
+            },
+        ]);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}",
+            analysis.diagnostics
+        );
+    }
+
+    #[test]
+    fn schema_error_uses_original_source_and_byte_offset_even_with_duplicate_names() {
+        let text = "// 中文\nscheduler invalid=1";
+        let analysis = analyze_sources(&[
+            SourceInput {
+                id: 1,
+                name: "file:///a:b",
+                text: "",
+            },
+            SourceInput {
+                id: 2,
+                name: "file:///a:b",
+                text,
+            },
+        ]);
+        let diag = &analysis.diagnostics[0];
+        assert_eq!(diag.source_id, 2);
+        assert_eq!(&text[diag.span.start..diag.span.end], "invalid=1");
+        assert!(diag.message.contains("file:///a:b:2:11"));
+    }
 
     #[test]
     fn analyzes_layered_templates_and_captures_defaulted_params_and_spans() {

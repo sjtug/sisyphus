@@ -25,12 +25,17 @@ impl<T> Patch<T> {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct RawConfig {
+pub(crate) struct RawRuntimeConfig {
     pub log_level: Option<LogLevel>,
     pub scheduler: RawSchedulerConfig,
     pub metrics: RawMetricsConfig,
     pub api: RawApiConfig,
     pub executor: RawExecutorConfig,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct RawConfig {
+    pub runtime: RawRuntimeConfig,
     pub defaults: RawDefaultsConfig,
     pub templates: IndexMap<String, RawTemplateConfig>,
     pub repos: IndexMap<String, RawRepoConfig>,
@@ -272,6 +277,12 @@ impl MirrorzLayer {
 type SplitEntries<'n> = (Vec<&'n KdlEntry>, Vec<(&'n str, &'n KdlEntry)>);
 type ListenContainer = (Option<Vec<String>>, Option<Patch<PathBuf>>);
 
+/// Keep the parser's byte offset alongside the public, human-readable error.
+pub(crate) struct NodeError {
+    pub offset: usize,
+    pub error: ConfigError,
+}
+
 struct ParseCtx<'a> {
     source_name: &'a str,
     input: &'a str,
@@ -296,14 +307,17 @@ impl<'a> ParseCtx<'a> {
         format!("{}:{line}:{col}", self.source_name)
     }
 
-    fn err(&self, offset: usize, message: impl Into<String>) -> ConfigError {
-        ConfigError::Schema {
-            path: self.loc(offset),
-            message: message.into(),
+    fn err(&self, offset: usize, message: impl Into<String>) -> NodeError {
+        NodeError {
+            offset,
+            error: ConfigError::Schema {
+                path: self.loc(offset),
+                message: message.into(),
+            },
         }
     }
 
-    fn reject_node_ty(&self, node: &KdlNode) -> Result<(), ConfigError> {
+    fn reject_node_ty(&self, node: &KdlNode) -> Result<(), NodeError> {
         if let Some(ty) = node.ty() {
             return Err(self.err(
                 node.span().offset(),
@@ -317,7 +331,7 @@ impl<'a> ParseCtx<'a> {
         Ok(())
     }
 
-    fn reject_entry_ty(&self, entry: &KdlEntry) -> Result<(), ConfigError> {
+    fn reject_entry_ty(&self, entry: &KdlEntry) -> Result<(), NodeError> {
         if let Some(ty) = entry.ty() {
             return Err(self.err(
                 entry.span().offset(),
@@ -327,7 +341,7 @@ impl<'a> ParseCtx<'a> {
         Ok(())
     }
 
-    fn reject_children(&self, node: &KdlNode) -> Result<(), ConfigError> {
+    fn reject_children(&self, node: &KdlNode) -> Result<(), NodeError> {
         if node.children().is_some() {
             return Err(self.err(
                 node.span().offset(),
@@ -337,7 +351,7 @@ impl<'a> ParseCtx<'a> {
         Ok(())
     }
 
-    fn split_entries<'n>(&self, node: &'n KdlNode) -> Result<SplitEntries<'n>, ConfigError> {
+    fn split_entries<'n>(&self, node: &'n KdlNode) -> Result<SplitEntries<'n>, NodeError> {
         let mut args = Vec::new();
         let mut props = Vec::new();
         let mut seen_props = HashSet::new();
@@ -360,18 +374,14 @@ impl<'a> ParseCtx<'a> {
         Ok((args, props))
     }
 
-    fn as_str<'e>(&self, entry: &'e KdlEntry, what: &str) -> Result<&'e str, ConfigError> {
+    fn as_str<'e>(&self, entry: &'e KdlEntry, what: &str) -> Result<&'e str, NodeError> {
         match entry.value() {
             KdlValue::String(s) => Ok(s.as_str()),
             _ => Err(self.err(entry.span().offset(), format!("{what} must be a string"))),
         }
     }
 
-    fn as_nullable_string(
-        &self,
-        entry: &KdlEntry,
-        what: &str,
-    ) -> Result<Patch<String>, ConfigError> {
+    fn as_nullable_string(&self, entry: &KdlEntry, what: &str) -> Result<Patch<String>, NodeError> {
         match entry.value() {
             KdlValue::String(s) => Ok(Patch::Set(s.clone())),
             KdlValue::Null => Ok(Patch::Clear),
@@ -382,7 +392,7 @@ impl<'a> ParseCtx<'a> {
         }
     }
 
-    fn as_string_or_int(&self, entry: &KdlEntry, what: &str) -> Result<String, ConfigError> {
+    fn as_string_or_int(&self, entry: &KdlEntry, what: &str) -> Result<String, NodeError> {
         match entry.value() {
             KdlValue::String(s) => Ok(s.clone()),
             KdlValue::Integer(n) => Ok(n.to_string()),
@@ -393,7 +403,7 @@ impl<'a> ParseCtx<'a> {
         }
     }
 
-    fn as_bool(&self, entry: &KdlEntry, what: &str) -> Result<bool, ConfigError> {
+    fn as_bool(&self, entry: &KdlEntry, what: &str) -> Result<bool, NodeError> {
         match entry.value() {
             KdlValue::Bool(b) => Ok(*b),
             _ => Err(self.err(
@@ -403,7 +413,7 @@ impl<'a> ParseCtx<'a> {
         }
     }
 
-    fn as_u32(&self, entry: &KdlEntry, what: &str) -> Result<u32, ConfigError> {
+    fn as_u32(&self, entry: &KdlEntry, what: &str) -> Result<u32, NodeError> {
         match entry.value() {
             KdlValue::Integer(n) => u32::try_from(*n).map_err(|_| {
                 self.err(
@@ -415,7 +425,7 @@ impl<'a> ParseCtx<'a> {
         }
     }
 
-    fn as_usize(&self, entry: &KdlEntry, what: &str) -> Result<usize, ConfigError> {
+    fn as_usize(&self, entry: &KdlEntry, what: &str) -> Result<usize, NodeError> {
         match entry.value() {
             KdlValue::Integer(n) => usize::try_from(*n).map_err(|_| {
                 self.err(
@@ -427,7 +437,7 @@ impl<'a> ParseCtx<'a> {
         }
     }
 
-    fn as_time_span(&self, entry: &KdlEntry, what: &str) -> Result<TimeSpan, ConfigError> {
+    fn as_time_span(&self, entry: &KdlEntry, what: &str) -> Result<TimeSpan, NodeError> {
         let raw = self.as_str(entry, what)?;
         parse_time_span(raw)
             .map_err(|err| self.err(entry.span().offset(), format!("{what}: {err}")))
@@ -437,7 +447,7 @@ impl<'a> ParseCtx<'a> {
         &self,
         entry: &KdlEntry,
         what: &str,
-    ) -> Result<Patch<ScalarValue>, ConfigError> {
+    ) -> Result<Patch<ScalarValue>, NodeError> {
         match entry.value() {
             KdlValue::Null => Ok(Patch::Clear),
             KdlValue::Bool(b) => Ok(Patch::Set(ScalarValue::Bool(*b))),
@@ -463,7 +473,7 @@ impl<'a> ParseCtx<'a> {
         }
     }
 
-    fn parse_string_list(&self, node: &KdlNode, what: &str) -> Result<Vec<String>, ConfigError> {
+    fn parse_string_list(&self, node: &KdlNode, what: &str) -> Result<Vec<String>, NodeError> {
         self.reject_node_ty(node)?;
         let (args, props) = self.split_entries(node)?;
         if let Some((k, entry)) = props.first() {
@@ -522,7 +532,7 @@ impl<'a> ParseCtx<'a> {
     }
 }
 
-fn parse_log_level(ctx: &ParseCtx<'_>, entry: &KdlEntry) -> Result<LogLevel, ConfigError> {
+fn parse_log_level(ctx: &ParseCtx<'_>, entry: &KdlEntry) -> Result<LogLevel, NodeError> {
     let raw = ctx.as_str(entry, "log-level")?;
     match raw {
         "error" => Ok(LogLevel::Error),
@@ -537,7 +547,7 @@ fn parse_log_level(ctx: &ParseCtx<'_>, entry: &KdlEntry) -> Result<LogLevel, Con
     }
 }
 
-fn parse_backend(ctx: &ParseCtx<'_>, entry: &KdlEntry) -> Result<Backend, ConfigError> {
+fn parse_backend(ctx: &ParseCtx<'_>, entry: &KdlEntry) -> Result<Backend, NodeError> {
     let raw = ctx.as_str(entry, "executor backend")?;
     match raw {
         "local" => Ok(Backend::Local),
@@ -549,7 +559,7 @@ fn parse_backend(ctx: &ParseCtx<'_>, entry: &KdlEntry) -> Result<Backend, Config
     }
 }
 
-fn parse_serve_mode(ctx: &ParseCtx<'_>, entry: &KdlEntry) -> Result<ServeMode, ConfigError> {
+fn parse_serve_mode(ctx: &ParseCtx<'_>, entry: &KdlEntry) -> Result<ServeMode, NodeError> {
     let raw = ctx.as_str(entry, "serve mode")?;
     match raw {
         "default" => Ok(ServeMode::Default),
@@ -569,7 +579,7 @@ fn parse_serve_mode(ctx: &ParseCtx<'_>, entry: &KdlEntry) -> Result<ServeMode, C
     }
 }
 
-fn parse_unified_mode(ctx: &ParseCtx<'_>, entry: &KdlEntry) -> Result<UnifiedMode, ConfigError> {
+fn parse_unified_mode(ctx: &ParseCtx<'_>, entry: &KdlEntry) -> Result<UnifiedMode, NodeError> {
     let raw = ctx.as_str(entry, "serve.unified")?;
     match raw {
         "" | "default" => Ok(UnifiedMode::Default),
@@ -587,7 +597,7 @@ fn parse_listen_container(
     node: &KdlNode,
     section: &str,
     allow_unix_socket: bool,
-) -> Result<ListenContainer, ConfigError> {
+) -> Result<ListenContainer, NodeError> {
     ctx.reject_node_ty(node)?;
     let (args, props) = ctx.split_entries(node)?;
     if let Some(arg) = args.first() {
@@ -649,7 +659,7 @@ fn parse_listen_container(
     Ok((prop_listen.or(child_listen), unix_socket))
 }
 
-fn parse_sync_layer(ctx: &ParseCtx<'_>, node: &KdlNode) -> Result<SyncLayer, ConfigError> {
+fn parse_sync_layer(ctx: &ParseCtx<'_>, node: &KdlNode) -> Result<SyncLayer, NodeError> {
     ctx.reject_node_ty(node)?;
     let (args, props) = ctx.split_entries(node)?;
 
@@ -759,7 +769,7 @@ fn parse_sync_layer(ctx: &ParseCtx<'_>, node: &KdlNode) -> Result<SyncLayer, Con
     Ok(layer)
 }
 
-fn parse_serve_layer(ctx: &ParseCtx<'_>, node: &KdlNode) -> Result<ServeLayer, ConfigError> {
+fn parse_serve_layer(ctx: &ParseCtx<'_>, node: &KdlNode) -> Result<ServeLayer, NodeError> {
     ctx.reject_node_ty(node)?;
     let (args, props) = ctx.split_entries(node)?;
     let mut layer = ServeLayer::default();
@@ -844,7 +854,7 @@ fn parse_serve_layer(ctx: &ParseCtx<'_>, node: &KdlNode) -> Result<ServeLayer, C
     Ok(layer)
 }
 
-fn parse_mirrorz_layer(ctx: &ParseCtx<'_>, node: &KdlNode) -> Result<MirrorzLayer, ConfigError> {
+fn parse_mirrorz_layer(ctx: &ParseCtx<'_>, node: &KdlNode) -> Result<MirrorzLayer, NodeError> {
     ctx.reject_node_ty(node)?;
     ctx.reject_children(node)?;
     let (args, props) = ctx.split_entries(node)?;
@@ -910,7 +920,7 @@ pub(crate) fn parse_kdl_into(
     let mut seen = FileSeenFlags::default();
 
     for node in doc.nodes() {
-        parse_top_level_node(source_name, input, node, &mut seen, acc)?;
+        parse_top_level_node(source_name, input, node, &mut seen, acc).map_err(|err| err.error)?;
     }
 
     Ok(())
@@ -923,7 +933,7 @@ pub(crate) fn parse_top_level_node(
     node: &KdlNode,
     seen: &mut FileSeenFlags,
     acc: &mut RawConfig,
-) -> Result<(), ConfigError> {
+) -> Result<(), NodeError> {
     let ctx = ParseCtx { source_name, input };
 
     match node.name().value() {
@@ -950,7 +960,7 @@ pub(crate) fn parse_top_level_node(
                     "`log-level` requires exactly one positional level argument",
                 ));
             }
-            acc.log_level = Some(parse_log_level(&ctx, args[0])?);
+            acc.runtime.log_level = Some(parse_log_level(&ctx, args[0])?);
         }
         "scheduler" => {
             if seen.scheduler {
@@ -972,15 +982,15 @@ pub(crate) fn parse_top_level_node(
             for (k, entry) in props {
                 match k {
                     "poll-interval" => {
-                        acc.scheduler.poll_interval =
+                        acc.runtime.scheduler.poll_interval =
                             Some(ctx.as_time_span(entry, "scheduler.poll-interval")?);
                     }
                     "concurrent-limit" => {
-                        acc.scheduler.concurrent_limit =
+                        acc.runtime.scheduler.concurrent_limit =
                             Some(ctx.as_usize(entry, "scheduler.concurrent-limit")?);
                     }
                     "checkpoint" => {
-                        acc.scheduler.checkpoint = Some(
+                        acc.runtime.scheduler.checkpoint = Some(
                             match ctx.as_nullable_string(entry, "scheduler.checkpoint")? {
                                 Patch::Set(s) => Patch::Set(PathBuf::from(s)),
                                 Patch::Clear => Patch::Clear,
@@ -1006,7 +1016,7 @@ pub(crate) fn parse_top_level_node(
             seen.metrics = true;
             let (listen, _) = parse_listen_container(&ctx, node, "metrics", false)?;
             if listen.is_some() {
-                acc.metrics.listen = listen;
+                acc.runtime.metrics.listen = listen;
             }
         }
         "api" => {
@@ -1047,7 +1057,7 @@ pub(crate) fn parse_top_level_node(
                             let (listen, _) =
                                 parse_listen_container(&ctx, child, "api.public", false)?;
                             if listen.is_some() {
-                                acc.api.public.listen = listen;
+                                acc.runtime.api.public.listen = listen;
                             }
                         }
                         "admin" => {
@@ -1061,10 +1071,10 @@ pub(crate) fn parse_top_level_node(
                             let (listen, unix_socket) =
                                 parse_listen_container(&ctx, child, "api.admin", true)?;
                             if listen.is_some() {
-                                acc.api.admin.listen = listen;
+                                acc.runtime.api.admin.listen = listen;
                             }
                             if unix_socket.is_some() {
-                                acc.api.admin.unix_socket = unix_socket;
+                                acc.runtime.api.admin.unix_socket = unix_socket;
                             }
                         }
                         other => {
@@ -1097,31 +1107,31 @@ pub(crate) fn parse_top_level_node(
                     ));
             }
             if let Some(arg) = args.first() {
-                acc.executor.backend = Some(parse_backend(&ctx, arg)?);
+                acc.runtime.executor.backend = Some(parse_backend(&ctx, arg)?);
             }
             for (k, entry) in props {
                 match k {
                     "unit-template" => {
-                        acc.executor.systemd.unit_template =
+                        acc.runtime.executor.systemd.unit_template =
                             Some(ctx.as_str(entry, "executor.unit-template")?.to_owned());
                     }
                     "slice" => {
-                        acc.executor.systemd.slice =
+                        acc.runtime.executor.systemd.slice =
                             Some(ctx.as_str(entry, "executor.slice")?.to_owned());
                     }
                     "runs-dir" => {
-                        acc.executor.systemd.runs_dir =
+                        acc.runtime.executor.systemd.runs_dir =
                             Some(match ctx.as_nullable_string(entry, "executor.runs-dir")? {
                                 Patch::Set(s) => Patch::Set(PathBuf::from(s)),
                                 Patch::Clear => Patch::Clear,
                             });
                     }
                     "stop-on-exit" => {
-                        acc.executor.systemd.stop_on_exit =
+                        acc.runtime.executor.systemd.stop_on_exit =
                             Some(ctx.as_bool(entry, "executor.stop-on-exit")?);
                     }
                     "record-missing-grace" => {
-                        acc.executor.systemd.record_missing_grace =
+                        acc.runtime.executor.systemd.record_missing_grace =
                             Some(ctx.as_time_span(entry, "executor.record-missing-grace")?);
                     }
                     other => {

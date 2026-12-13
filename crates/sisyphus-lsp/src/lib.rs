@@ -60,8 +60,23 @@ pub struct ServerState {
     workspace_roots: Vec<PathBuf>,
     configured_templates: Vec<PathBuf>,
     open_docs: HashMap<Uri, String>,
+    /// Include candidates not yet on disk so opening a new layer refreshes its consumers.
+    template_candidates: HashMap<Uri, Vec<Uri>>,
     /// Cached last syntax-valid analysis per document for resilient completions.
     last_good: HashMap<Uri, WorkspaceAnalysis>,
+}
+
+fn template_key(path: &Path) -> PathBuf {
+    // Header directives commonly contain `..` even when the file is still unsaved.
+    fs::canonicalize(path).unwrap_or_else(|_| {
+        match (
+            path.parent().and_then(|p| fs::canonicalize(p).ok()),
+            path.file_name(),
+        ) {
+            (Some(parent), Some(name)) => parent.join(name),
+            _ => path.to_owned(),
+        }
+    })
 }
 
 impl ServerState {
@@ -93,6 +108,7 @@ impl ServerState {
             workspace_roots,
             configured_templates,
             open_docs: HashMap::new(),
+            template_candidates: HashMap::new(),
             last_good: HashMap::new(),
         }
     }
@@ -102,6 +118,9 @@ impl ServerState {
             return Some(text.clone());
         }
         let path = uri_to_path(uri)?;
+        if !path.is_file() {
+            return None;
+        }
         fs::read_to_string(path).ok()
     }
 
@@ -110,24 +129,20 @@ impl ServerState {
     /// 2. Configured CLI / `initializationOptions.templates`
     /// 3. Auto-discovered `<dir>/templates.kdl` and `<dir>/sisyphus/templates.kdl`
     ///    walking up to workspace/git root (skipped when editing a `templates.kdl` itself).
-    fn discover_templates(&self, active_uri: &Uri, active_text: &str) -> Vec<PathBuf> {
+    fn discover_templates(&self, active_uri: &Uri, active_text: &str) -> Vec<Uri> {
         let active_path = uri_to_path(active_uri);
-        let active_canon = active_path
-            .as_deref()
-            .and_then(|p| fs::canonicalize(p).ok());
-        let mut seen: HashSet<PathBuf> = HashSet::new();
-        if let Some(canon) = &active_canon {
-            seen.insert(canon.clone());
+        let mut seen = HashSet::new();
+        if let Some(path) = &active_path {
+            seen.insert(template_key(path));
         }
 
         let mut result = Vec::new();
         let mut push_candidate = |p: PathBuf| {
-            if !p.is_file() {
-                return;
-            }
-            let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-            if seen.insert(key) {
-                result.push(p);
+            let key = template_key(&p);
+            if let Some(uri) = path_to_uri(&key)
+                && seen.insert(key)
+            {
+                result.push(uri);
             }
         };
 
@@ -198,29 +213,24 @@ impl ServerState {
     fn load_and_analyze(&mut self, uri: &Uri) -> Option<(Vec<AnalyzedSource>, WorkspaceAnalysis)> {
         let active_text = self.doc_text(uri)?;
         let active_path = uri_to_path(uri);
-        let template_paths = self.discover_templates(uri, &active_text);
+        let template_uris = self.discover_templates(uri, &active_text);
 
-        let mut sources = Vec::with_capacity(template_paths.len() + 1);
-        for (idx, tpl_path) in template_paths.into_iter().enumerate() {
-            let Some(tpl_uri) = path_to_uri(&tpl_path) else {
-                continue;
-            };
-            let Some(text) = self
-                .open_docs
-                .get(&tpl_uri)
-                .cloned()
-                .or_else(|| fs::read_to_string(&tpl_path).ok())
-            else {
+        let mut sources = Vec::with_capacity(template_uris.len() + 1);
+        for tpl_uri in &template_uris {
+            let Some(text) = self.doc_text(tpl_uri) else {
                 continue;
             };
             let line_index = LineIndex::new(&text);
             sources.push(AnalyzedSource {
-                id: idx,
-                uri: tpl_uri,
-                path: Some(tpl_path),
+                id: sources.len(),
+                uri: tpl_uri.clone(),
+                path: uri_to_path(tpl_uri),
                 text,
                 line_index,
             });
+        }
+        if self.open_docs.contains_key(uri) {
+            self.template_candidates.insert(uri.clone(), template_uris);
         }
 
         let active_id = sources.len();
@@ -257,6 +267,14 @@ impl ServerState {
             return;
         };
         let diagnostics = compute_diagnostics(&analysis, active);
+        Self::send_diagnostics(connection, uri, diagnostics);
+    }
+
+    fn send_diagnostics(
+        connection: &Connection,
+        uri: &Uri,
+        diagnostics: Vec<lsp_types::Diagnostic>,
+    ) {
         let params = PublishDiagnosticsParams {
             uri: uri.clone(),
             diagnostics,
@@ -267,19 +285,14 @@ impl ServerState {
     }
 
     fn refresh_open_dependents(&mut self, connection: &Connection, changed_uri: &Uri) {
-        let is_tpl = uri_to_path(changed_uri)
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .is_some_and(|n| n.contains("template"));
-        if !is_tpl {
-            return;
-        }
         let others: Vec<Uri> = self
-            .open_docs
-            .keys()
-            .filter(|u| *u != changed_uri)
-            .cloned()
+            .template_candidates
+            .iter()
+            .filter(|(_, candidates)| candidates.contains(changed_uri))
+            .map(|(uri, _)| uri.clone())
             .collect();
         for other in others {
+            self.last_good.remove(&other);
             self.publish_diagnostics_for(connection, &other);
         }
     }
@@ -354,7 +367,10 @@ fn handle_notification(state: &mut ServerState, connection: &Connection, notif: 
             {
                 let uri = params.text_document.uri;
                 state.open_docs.remove(&uri);
+                state.template_candidates.remove(&uri);
                 state.last_good.remove(&uri);
+                ServerState::send_diagnostics(connection, &uri, Vec::new());
+                state.refresh_open_dependents(connection, &uri);
             }
         }
         _ => {}

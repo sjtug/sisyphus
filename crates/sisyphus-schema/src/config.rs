@@ -15,8 +15,8 @@ use thiserror::Error;
 use crate::systemd::{NamingError, unit_name, validate_template};
 
 use self::raw::{
-    MirrorzLayer, Patch, RawConfig, RawRepoConfig, RawTemplateConfig, ServeLayer, SyncLayer,
-    parse_kdl_into,
+    MirrorzLayer, Patch, RawConfig, RawRepoConfig, RawRuntimeConfig, RawTemplateConfig, ServeLayer,
+    SyncLayer, parse_kdl_into,
 };
 pub use self::size::{SizeParseError, parse_human_size};
 use self::template::{
@@ -385,29 +385,18 @@ impl Config {
     }
 }
 
-fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Config, ConfigError> {
+/// Resolve runtime settings before catalog resolution, including CLI overrides.
+pub(crate) fn resolve_runtime(raw: RawRuntimeConfig, overrides: &CliOverrides) -> Config {
     let log_level = overrides
         .log_level
         .or(raw.log_level)
         .unwrap_or(LogLevel::Info);
 
     let poll_interval = raw.scheduler.poll_interval.unwrap_or(DEFAULT_POLL_INTERVAL);
-    if poll_interval.is_zero() {
-        return Err(ConfigError::Validation(
-            "`scheduler.poll-interval` must be > 0".to_owned(),
-        ));
-    }
-
     let concurrent_limit = raw
         .scheduler
         .concurrent_limit
         .unwrap_or(DEFAULT_CONCURRENT_LIMIT);
-    if concurrent_limit == 0 {
-        return Err(ConfigError::Validation(
-            "`scheduler.concurrent-limit` must be > 0".to_owned(),
-        ));
-    }
-
     let mut checkpoint = None;
     if let Some(patch) = raw.scheduler.checkpoint {
         patch.apply_to(&mut checkpoint);
@@ -415,23 +404,18 @@ fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Conf
     if let Some(cp) = &overrides.checkpoint {
         checkpoint = Some(cp.clone());
     }
-    if let Some(cp) = &checkpoint {
-        validate_path("scheduler.checkpoint", cp)?;
-    }
 
     let metrics_listen = overrides
         .metrics_listen
         .clone()
         .or(raw.metrics.listen)
         .unwrap_or_else(|| vec![DEFAULT_METRICS_LISTEN.to_owned()]);
-    validate_listen_addrs("metrics.listen", &metrics_listen)?;
 
     let admin_listen = overrides
         .admin_api_listen
         .clone()
         .or(raw.api.admin.listen)
         .unwrap_or_default();
-    validate_listen_addrs("api.admin.listen", &admin_listen)?;
 
     let mut admin_unix_socket = None;
     if let Some(patch) = raw.api.admin.unix_socket {
@@ -439,9 +423,6 @@ fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Conf
     }
     if let Some(sock) = &overrides.admin_unix_socket {
         admin_unix_socket = Some(sock.clone());
-    }
-    if let Some(sock) = &admin_unix_socket {
-        validate_path("api.admin.unix-socket", sock)?;
     }
 
     let public_listen = if let Some(addrs) = &overrides.public_api_listen {
@@ -453,7 +434,6 @@ fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Conf
     } else {
         vec![DEFAULT_PUBLIC_API_LISTEN.to_owned()]
     };
-    validate_listen_addrs("api.public.listen", &public_listen)?;
 
     let backend = overrides
         .backend
@@ -465,15 +445,12 @@ fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Conf
         .clone()
         .or(raw.executor.systemd.unit_template)
         .unwrap_or_else(|| DEFAULT_SYSTEMD_UNIT_TEMPLATE.to_owned());
-    reject_nul("executor.unit-template", &unit_template)?;
-    validate_template(&unit_template)?;
 
     let slice = overrides
         .systemd_slice
         .clone()
         .or(raw.executor.systemd.slice)
         .unwrap_or_else(|| DEFAULT_SYSTEMD_SLICE.to_owned());
-    validate_slice(&slice)?;
 
     let mut runs_dir = None;
     if let Some(patch) = raw.executor.systemd.runs_dir {
@@ -485,15 +462,6 @@ fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Conf
     if runs_dir.is_none() {
         runs_dir = checkpoint.as_deref().map(derive_runs_dir);
     }
-    if let Some(dir) = &runs_dir {
-        validate_path("executor.runs-dir", dir)?;
-    }
-    if backend == Backend::Systemd && runs_dir.is_none() {
-        return Err(ConfigError::Validation(
-            "`executor.runs-dir` must be set (or derivable from `scheduler.checkpoint`) when `executor` backend is `systemd`"
-                .to_owned(),
-        ));
-    }
 
     let stop_on_exit = raw.executor.systemd.stop_on_exit.unwrap_or(false);
 
@@ -502,10 +470,118 @@ fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Conf
         .systemd
         .record_missing_grace
         .unwrap_or(DEFAULT_RECORD_MISSING_GRACE);
-    if record_missing_grace.is_zero() {
-        return Err(ConfigError::Validation(
-            "`executor.record-missing-grace` must be > 0".to_owned(),
-        ));
+
+    Config {
+        log_level,
+        scheduler: SchedulerConfig {
+            poll_interval,
+            concurrent_limit,
+            checkpoint,
+        },
+        metrics: MetricsConfig {
+            listen: metrics_listen,
+        },
+        api: ApiConfig {
+            public: PublicApiConfig {
+                listen: public_listen,
+            },
+            admin: AdminApiConfig {
+                listen: admin_listen,
+                unix_socket: admin_unix_socket,
+            },
+        },
+        executor: ExecutorConfig {
+            backend,
+            systemd: SystemdExecutorConfig {
+                unit_template,
+                slice,
+                runs_dir,
+                stop_on_exit,
+                record_missing_grace,
+            },
+        },
+        repos: Vec::new(),
+        declared_storage_paths: Vec::new(),
+    }
+}
+
+/// The CLI returns the first error; editors can report all invalid runtime fields.
+pub(crate) fn runtime_errors(config: &Config) -> impl Iterator<Item = (&'static str, ConfigError)> {
+    fn check(
+        field: &'static str,
+        validate: impl FnOnce(&str) -> Result<(), ConfigError>,
+    ) -> Option<(&'static str, ConfigError)> {
+        validate(field).err().map(|err| (field, err))
+    }
+
+    fn positive(field: &str, zero: bool) -> Result<(), ConfigError> {
+        if zero {
+            return Err(ConfigError::Validation(format!("`{field}` must be > 0")));
+        }
+        Ok(())
+    }
+
+    let scheduler = &config.scheduler;
+    let systemd = &config.executor.systemd;
+    let admin = &config.api.admin;
+    [
+        check("scheduler.poll-interval", |field| {
+            positive(field, scheduler.poll_interval.is_zero())
+        }),
+        check("scheduler.concurrent-limit", |field| {
+            positive(field, scheduler.concurrent_limit == 0)
+        }),
+        check("scheduler.checkpoint", |field| {
+            match &scheduler.checkpoint {
+                Some(cp) => validate_path(field, cp),
+                None if config.executor.backend == Backend::Systemd => {
+                    Err(ConfigError::Validation(
+                        "`scheduler.checkpoint` must be set when `executor` backend is `systemd`"
+                            .to_owned(),
+                    ))
+                }
+                None => Ok(()),
+            }
+        }),
+        check("metrics.listen", |field| {
+            validate_listen_addrs(field, &config.metrics.listen)
+        }),
+        check("api.admin.listen", |field| {
+            validate_listen_addrs(field, &admin.listen)
+        }),
+        check("api.admin.unix-socket", |field| {
+            admin
+                .unix_socket
+                .as_deref()
+                .map_or(Ok(()), |p| validate_path(field, p))
+        }),
+        check("api.public.listen", |field| {
+            validate_listen_addrs(field, &config.api.public.listen)
+        }),
+        check("executor.unit-template", |field| {
+            reject_nul(field, &systemd.unit_template)?;
+            validate_template(&systemd.unit_template)?;
+            Ok(())
+        }),
+        check("executor.slice", |_| validate_slice(&systemd.slice)),
+        check("executor.runs-dir", |field| {
+            systemd
+                .runs_dir
+                .as_deref()
+                .map_or(Ok(()), |p| validate_path(field, p))
+        }),
+        check("executor.record-missing-grace", |field| {
+            positive(field, systemd.record_missing_grace.is_zero())
+        }),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Config, ConfigError> {
+    let runtime = resolve_runtime(raw.runtime, overrides);
+    if let Some((_, err)) = runtime_errors(&runtime).next() {
+        return Err(err);
     }
 
     // Validate defaults upfront.
@@ -548,8 +624,8 @@ fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Conf
             &raw.defaults.mirrorz,
             &raw.templates,
             &template_chains,
-            backend,
-            &unit_template,
+            runtime.executor.backend,
+            &runtime.executor.systemd.unit_template,
             &mut declared_storage_paths,
         )?;
         resolved_repos.push(resolved);
@@ -558,36 +634,9 @@ fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Conf
     validate_mirrorz_links(&resolved_repos)?;
 
     Ok(Config {
-        log_level,
-        scheduler: SchedulerConfig {
-            poll_interval,
-            concurrent_limit,
-            checkpoint,
-        },
-        metrics: MetricsConfig {
-            listen: metrics_listen,
-        },
-        api: ApiConfig {
-            public: PublicApiConfig {
-                listen: public_listen,
-            },
-            admin: AdminApiConfig {
-                listen: admin_listen,
-                unix_socket: admin_unix_socket,
-            },
-        },
-        executor: ExecutorConfig {
-            backend,
-            systemd: SystemdExecutorConfig {
-                unit_template,
-                slice,
-                runs_dir,
-                stop_on_exit,
-                record_missing_grace,
-            },
-        },
         repos: resolved_repos,
         declared_storage_paths,
+        ..runtime
     })
 }
 
@@ -761,20 +810,13 @@ pub(crate) fn resolve_repo(
             )));
         }
 
-        let retry_interval = match merged_sync.retry_interval {
-            Some(raw_span) => {
-                let span = parse_time_span(&raw_span).map_err(|err| {
-                    ConfigError::Validation(format!("{sync_ctx}.retry-interval: {err}"))
-                })?;
-                if span.is_zero() {
-                    return Err(ConfigError::Validation(format!(
-                        "{sync_ctx}.retry-interval must be > 0"
-                    )));
-                }
-                Some(span)
-            }
-            None => None,
-        };
+        // A zero retry delay requests an immediate retry.
+        let retry_interval = merged_sync
+            .retry_interval
+            .as_deref()
+            .map(parse_time_span)
+            .transpose()
+            .map_err(|err| ConfigError::Validation(format!("{sync_ctx}.retry-interval: {err}")))?;
 
         let mut rlimit_mem = None;
         if let Some(patch) = merged_sync.rlimit_mem {
@@ -1029,13 +1071,8 @@ pub(crate) fn validate_raw_sync_layer(
     if let Some(raw_retry) = &layer.retry_interval {
         reject_nul(&format!("{ctx}.retry-interval"), raw_retry)?;
         if !allow_placeholders || !raw_retry.contains('{') {
-            let parsed = parse_time_span(raw_retry)
+            parse_time_span(raw_retry)
                 .map_err(|err| ConfigError::Validation(format!("{ctx}.retry-interval: {err}")))?;
-            if parsed.is_zero() {
-                return Err(ConfigError::Validation(format!(
-                    "{ctx}.retry-interval must be > 0"
-                )));
-            }
         }
     }
     if let Some(Patch::Set(raw_mem)) = &layer.rlimit_mem {
@@ -1616,6 +1653,57 @@ template "base" {
         assert!(demo.sync.timeout.is_none());
         assert_eq!(demo.sync.env.get("keep"), Some(&ScalarValue::Int(1)));
         assert!(!demo.sync.env.contains_key("proxy"));
+    }
+
+    #[test]
+    fn systemd_requires_checkpoint_after_overrides_even_with_runs_dir() {
+        let kdl = r#"executor systemd runs-dir="/runs""#;
+        for input in [kdl, "executor systemd"] {
+            let err = Config::from_kdl_str(input).unwrap_err();
+            assert!(err.to_string().contains("scheduler.checkpoint"), "{err}");
+        }
+
+        let mut overrides = CliOverrides {
+            backend: Some(Backend::Local),
+            ..Default::default()
+        };
+        let local = Config::from_kdl_str_with_overrides(kdl, &overrides).unwrap();
+        assert!(local.scheduler.checkpoint.is_none());
+        let catalog = r#"repo "demo" { sync external }"#;
+        assert!(
+            Config::from_kdl_str(catalog)
+                .unwrap()
+                .scheduler
+                .checkpoint
+                .is_none()
+        );
+
+        overrides.backend = Some(Backend::Systemd);
+        overrides.runs_dir = Some("/runs".into());
+        let err = Config::from_kdl_str_with_overrides(catalog, &overrides).unwrap_err();
+        assert!(err.to_string().contains("scheduler.checkpoint"), "{err}");
+        overrides.checkpoint = Some("/state/checkpoint.json".into());
+        let cfg =
+            Config::from_kdl_str_with_overrides("scheduler checkpoint=#null", &overrides).unwrap();
+        assert_eq!(cfg.scheduler.checkpoint, overrides.checkpoint);
+        assert_eq!(cfg.executor.systemd.runs_dir, overrides.runs_dir);
+    }
+
+    #[test]
+    fn zero_retry_interval_is_an_immediate_retry() {
+        let kdl = r#"
+defaults { sync retry-interval="0s" }
+template "command" { sync script="/bin/true" interval="1h" }
+(command)repo "inherited"
+(command)repo "explicit" { sync retry-interval="0s" }
+"#;
+        let cfg = Config::from_kdl_str(kdl).unwrap();
+        for name in ["inherited", "explicit"] {
+            let sync = &cfg.find_repo(name).unwrap().sync;
+            assert_eq!(sync.effective_retry_interval(), TimeSpan::ZERO);
+        }
+        assert!(Config::from_kdl_str(&kdl.replace("0s", "invalid")).is_err());
+        assert!(Config::from_kdl_str(&kdl.replace("1h", "0s")).is_err());
     }
 
     #[test]
