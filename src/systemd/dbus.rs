@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
-use tracing::{debug, warn};
+use tracing::debug;
 use zbus::fdo::PropertiesProxy;
 use zbus::names::InterfaceName;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
@@ -77,7 +78,7 @@ trait SystemdManager {
 /// Pure-Rust systemd D-Bus client talking to the system bus (`/run/dbus/system_bus_socket`).
 #[derive(Clone)]
 pub struct DbusSystemdClient {
-    conn: Connection,
+    conn: Arc<RwLock<Connection>>,
     start_timeout: Duration,
     stop_timeout: Duration,
 }
@@ -94,7 +95,7 @@ impl DbusSystemdClient {
             debug!(error = %err, "systemd Manager.Subscribe failed (non-fatal if read-only)");
         }
         Ok(Self {
-            conn,
+            conn: Arc::new(RwLock::new(conn)),
             start_timeout: DEFAULT_START_TIMEOUT,
             stop_timeout: DEFAULT_STOP_TIMEOUT,
         })
@@ -106,18 +107,25 @@ impl DbusSystemdClient {
         self
     }
 
-    async fn manager(&self) -> Result<SystemdManagerProxy<'_>, SystemdError> {
-        SystemdManagerProxy::new(&self.conn)
+    fn connection(&self) -> Connection {
+        self.conn
+            .read()
+            .expect("D-Bus connection lock poisoned")
+            .clone()
+    }
+
+    async fn manager(conn: &Connection) -> Result<SystemdManagerProxy<'static>, SystemdError> {
+        SystemdManagerProxy::new(conn)
             .await
             .map_err(|e| SystemdError::Dbus(e.to_string()))
     }
 
     async fn fetch_unit_state_at_path(
-        &self,
+        conn: &Connection,
         unit: &str,
         path: OwnedObjectPath,
     ) -> Result<UnitState, SystemdError> {
-        let props = PropertiesProxy::builder(&self.conn)
+        let props = PropertiesProxy::builder(conn)
             .destination(SYSTEMD_DEST)
             .map_err(|e| SystemdError::Dbus(e.to_string()))?
             .path(path)
@@ -191,7 +199,8 @@ impl DbusSystemdClient {
 impl SystemdClient for DbusSystemdClient {
     fn start_unit<'a>(&'a self, unit: &'a str) -> BoxFuture<'a, Result<(), SystemdError>> {
         Box::pin(async move {
-            let manager = self.manager().await?;
+            let conn = self.connection();
+            let manager = Self::manager(&conn).await?;
 
             // Best-effort reset of prior failed state so systemd starts cleanly.
             if let Err(err) = manager.reset_failed_unit(unit).await
@@ -243,7 +252,8 @@ impl SystemdClient for DbusSystemdClient {
 
     fn stop_unit<'a>(&'a self, unit: &'a str) -> BoxFuture<'a, Result<(), SystemdError>> {
         Box::pin(async move {
-            let manager = self.manager().await?;
+            let conn = self.connection();
+            let manager = Self::manager(&conn).await?;
 
             // Subscribe to JobRemoved BEFORE calling StopUnit.
             let mut removed = manager
@@ -291,7 +301,8 @@ impl SystemdClient for DbusSystemdClient {
 
     fn reset_failed_unit<'a>(&'a self, unit: &'a str) -> BoxFuture<'a, Result<(), SystemdError>> {
         Box::pin(async move {
-            let manager = self.manager().await?;
+            let conn = self.connection();
+            let manager = Self::manager(&conn).await?;
             match manager.reset_failed_unit(unit).await {
                 Ok(()) => Ok(()),
                 Err(err) if is_ignorable_reset_error(&err) => Ok(()),
@@ -307,13 +318,14 @@ impl SystemdClient for DbusSystemdClient {
         unit: &'a str,
     ) -> BoxFuture<'a, Result<Option<UnitState>, SystemdError>> {
         Box::pin(async move {
-            let manager = self.manager().await?;
+            let conn = self.connection();
+            let manager = Self::manager(&conn).await?;
             let path = match manager.get_unit(unit).await {
                 Ok(path) => path,
                 Err(err) if is_no_such_unit(&err) => return Ok(None),
                 Err(err) => return Err(SystemdError::Dbus(format!("GetUnit({unit}): {err}"))),
             };
-            match self.fetch_unit_state_at_path(unit, path).await {
+            match Self::fetch_unit_state_at_path(&conn, unit, path).await {
                 Ok(state) => Ok(Some(state)),
                 Err(SystemdError::Dbus(msg)) if msg.contains("UnknownObject") => Ok(None),
                 Err(err) => Err(err),
@@ -326,7 +338,8 @@ impl SystemdClient for DbusSystemdClient {
         pattern: &'a str,
     ) -> BoxFuture<'a, Result<Vec<UnitState>, SystemdError>> {
         Box::pin(async move {
-            let manager = self.manager().await?;
+            let conn = self.connection();
+            let manager = Self::manager(&conn).await?;
             let units = manager
                 .list_units_by_patterns(&[], &[pattern])
                 .await
@@ -334,7 +347,7 @@ impl SystemdClient for DbusSystemdClient {
 
             let mut out = Vec::with_capacity(units.len());
             for (name, _, _, _, _, _, path, _, _, _) in units {
-                match self.fetch_unit_state_at_path(&name, path).await {
+                match Self::fetch_unit_state_at_path(&conn, &name, path).await {
                     Ok(state) => out.push(state),
                     Err(err) => {
                         debug!(unit = %name, error = %err, "skipping unit that disappeared during inspection");
@@ -351,10 +364,14 @@ impl SystemdClient for DbusSystemdClient {
     ) -> BoxFuture<'a, Result<mpsc::Receiver<()>, SystemdError>> {
         let pattern = pattern.to_owned();
         Box::pin(async move {
-            let conn = self.conn.clone();
-            let manager = SystemdManagerProxy::new(&conn)
+            // The broker may have restarted. A new match stream on the old
+            // connection is not enough: replace the transport for RPCs too.
+            // Each in-flight operation keeps its own consistent connection.
+            let conn = Connection::system()
                 .await
                 .map_err(|e| SystemdError::Dbus(e.to_string()))?;
+            let manager = Self::manager(&conn).await?;
+
             if let Err(err) = manager.subscribe().await
                 && !is_already_subscribed(&err)
             {
@@ -378,6 +395,7 @@ impl SystemdClient for DbusSystemdClient {
                 .await
                 .map_err(|e| SystemdError::Dbus(e.to_string()))?;
 
+            *self.conn.write().expect("D-Bus connection lock poisoned") = conn.clone();
             let (tx, rx) = mpsc::channel(32);
 
             tokio::spawn(async move {
@@ -387,6 +405,7 @@ impl SystemdClient for DbusSystemdClient {
 
                 loop {
                     tokio::select! {
+                        _ = tx.closed() => break,
                         sig = job_removed.next() => {
                             let Some(sig) = sig else { break; };
                             if let Ok(args) = sig.args()
@@ -421,11 +440,8 @@ impl SystemdClient for DbusSystemdClient {
                             }
                         }
                     }
-                    if tx.is_closed() {
-                        break;
-                    }
                 }
-                warn!("systemd D-Bus signal subscriber task exited");
+                debug!("systemd D-Bus signal subscriber task exited");
             });
 
             Ok(rx)
