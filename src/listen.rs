@@ -82,16 +82,45 @@ pub fn listen_tcp(addr: &str) -> io::Result<TcpListener> {
 #[cfg(unix)]
 pub fn listen_unix(path: &Path) -> io::Result<tokio::net::UnixListener> {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{
+        DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+    };
 
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
+    // Use a dedicated parent, never chmod the cwd, /run, /tmp or a symlink target.
+    let parent = path
+        .parent()
+        .filter(|p| p.file_name().is_some() && p.parent() != Some(Path::new("/")))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "admin socket requires a dedicated parent directory",
+            )
+        })?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)?;
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent)?;
+    let meta = dir.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o1000 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "admin socket requires a private, owned directory",
+        ));
     }
-
-    match fs::remove_file(path) {
-        Ok(()) => {}
+    dir.set_permissions(fs::Permissions::from_mode(0o700))?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => fs::remove_file(path)?,
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "refusing to replace non-socket",
+            ));
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
@@ -122,6 +151,24 @@ mod tests {
         assert!(parse_listen_addr(":notaport").is_err());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tightens_existing_parent_before_bind_without_replacing_regular_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parent = tmp.path().join("run");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = parent.join("admin.sock");
+        std::fs::write(&path, "not a socket").unwrap();
+        assert!(listen_unix(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a socket");
+        assert_eq!(
+            std::fs::metadata(parent).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
     #[tokio::test]
     async fn binds_tcp_and_0600_unix_socket() {
         let tcp = listen_tcp("127.0.0.1:0").unwrap();
@@ -135,6 +182,14 @@ mod tests {
             let _unix = listen_unix(&sock_path).unwrap();
             let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
+            assert_eq!(
+                std::fs::metadata(sock_path.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
         }
     }
 }
