@@ -522,8 +522,23 @@ fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Conf
         validate_raw_mirrorz_layer(&format!("template {tpl_name:?}.mirrorz"), &tpl.mirrorz)?;
     }
 
-    let mut resolved_repos = Vec::with_capacity(raw.repos.len());
     let mut declared_storage_paths = Vec::new();
+    collect_raw_storage_paths(
+        "defaults",
+        &raw.defaults.sync,
+        &raw.defaults.serve,
+        &mut declared_storage_paths,
+    );
+    for (tpl_name, tpl) in &raw.templates {
+        collect_raw_storage_paths(
+            &format!("templates.{tpl_name}"),
+            &tpl.sync,
+            &tpl.serve,
+            &mut declared_storage_paths,
+        );
+    }
+
+    let mut resolved_repos = Vec::with_capacity(raw.repos.len());
     for (name, repo) in raw.repos {
         let resolved = resolve_repo(
             name,
@@ -1160,6 +1175,41 @@ fn validate_raw_mirrorz_layer(ctx: &str, layer: &MirrorzLayer) -> Result<(), Con
         reject_nul(&format!("{ctx}.url"), s)?;
     }
     Ok(())
+}
+
+fn collect_raw_storage_paths(
+    prefix: &str,
+    sync: &SyncLayer,
+    serve: &ServeLayer,
+    out: &mut Vec<DeclaredStoragePath>,
+) {
+    if let Some(Patch::Set(path)) = &sync.path
+        && !path.contains('{')
+    {
+        out.push(DeclaredStoragePath {
+            field: format!("{prefix}.sync.path"),
+            path: path.clone(),
+        });
+    }
+    for (key, patch) in &sync.env {
+        if STORAGE_ENV_KEYS.contains(&key.as_str())
+            && let Patch::Set(ScalarValue::Str(path)) = patch
+            && !path.contains('{')
+        {
+            out.push(DeclaredStoragePath {
+                field: format!("{prefix}.sync.env.{key}"),
+                path: path.clone(),
+            });
+        }
+    }
+    if let Some(Patch::Set(path)) = &serve.path
+        && !path.contains('{')
+    {
+        out.push(DeclaredStoragePath {
+            field: format!("{prefix}.serve.path"),
+            path: path.clone(),
+        });
+    }
 }
 
 fn validate_mirrorz_links(repos: &[ResolvedRepo]) -> Result<(), ConfigError> {
