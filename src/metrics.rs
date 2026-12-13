@@ -3,7 +3,8 @@ use std::sync::{Arc, RwLock};
 use chrono::{DateTime, Utc};
 use prometheus::core::{Collector, Desc};
 use prometheus::{
-    Encoder, HistogramOpts, HistogramVec, IntCounterVec, Opts, Registry, TextEncoder, proto,
+    Encoder, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, Opts, Registry, TextEncoder,
+    proto,
 };
 
 use crate::systemd::Outcome;
@@ -64,11 +65,20 @@ pub struct SisyphusMetrics {
     worker_sync_runs_total: IntCounterVec,
     sync_duration_seconds: HistogramVec,
     runlog_record_missing_total: IntCounterVec,
+    checkpoint_write_failures: IntCounter,
 }
 
 impl SisyphusMetrics {
     pub fn new(snapshot: Arc<RwLock<ManagerMetricsSnapshot>>) -> Self {
         let registry = Registry::new();
+        let checkpoint_write_failures = IntCounter::new(
+            "sisyphus_checkpoint_write_failures_total",
+            "Failed durable checkpoint writes.",
+        )
+        .expect("valid checkpoint counter");
+        registry
+            .register(Box::new(checkpoint_write_failures.clone()))
+            .expect("register checkpoint counter");
 
         let success_sync = IntCounterVec::new(
             Opts::new(
@@ -171,6 +181,33 @@ impl SisyphusMetrics {
             worker_sync_runs_total,
             sync_duration_seconds,
             runlog_record_missing_total,
+            checkpoint_write_failures,
+        }
+    }
+
+    pub(crate) fn checkpoint_failed(&self) {
+        self.checkpoint_write_failures.inc();
+    }
+
+    /// Forget worker series only once its last outstanding invocation has drained.
+    pub(crate) fn remove_worker(&self, worker: &str) {
+        for counter in [
+            &self.success_sync,
+            &self.fail_sync,
+            &self.runlog_record_missing_total,
+        ] {
+            let _ = counter.remove_label_values(&[worker]);
+        }
+        for outcome in [
+            Outcome::Success,
+            Outcome::Fail,
+            Outcome::Canceled,
+            Outcome::Timeout,
+            Outcome::Unknown,
+        ] {
+            let labels = [worker, outcome.as_str()];
+            let _ = self.worker_attempts_total.remove_label_values(&labels);
+            let _ = self.worker_sync_runs_total.remove_label_values(&labels);
         }
     }
 

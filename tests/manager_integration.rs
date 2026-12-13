@@ -7,7 +7,8 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use chrono::{Duration as ChronoDuration, Utc};
-use sisyphus::config::{Backend, CliOverrides, Config};
+use sisyphus::checkpoint::{OutstandingLaunch, StopReason, load_checkpoint, save_checkpoint};
+use sisyphus::config::{Backend, CliOverrides, Config, LogLevel, TimeSpan};
 use sisyphus::http_api::{ApiState, admin_router, exporter_router, public_router};
 use sisyphus::listen::{listen_tcp, listen_unix};
 use sisyphus::manager::{Manager, ManagerStatusSummary};
@@ -735,6 +736,12 @@ interval = "1h"
     assert_eq!(reload.draining, 1, "active removed worker alpha must drain");
     assert_eq!(mgr.detail().concurrent_limit, 4);
     assert!(
+        mgr.metrics()
+            .encode_text()
+            .unwrap()
+            .contains(r#"worker="alpha""#)
+    );
+    assert!(
         fake.stopped_units().is_empty(),
         "reload must not interrupt active alpha"
     );
@@ -763,7 +770,12 @@ interval = "1h"
     .unwrap();
     mgr.reconcile_once().await.unwrap();
     assert!(load_pending(&host_runs).unwrap().is_empty());
-    assert_eq!(mgr.metrics().success_sync_count("alpha"), 1);
+    assert!(
+        !mgr.metrics()
+            .encode_text()
+            .unwrap()
+            .contains(r#"worker="alpha""#)
+    );
 }
 
 #[tokio::test]
@@ -1412,4 +1424,501 @@ interval = "1h"
     let db = mgr.get_worker("beta").unwrap();
     assert_eq!(db.state, "idle");
     assert!(db.invocation_id.is_none());
+}
+
+const A_UNIT: &str = "sisyphus-sync@a.service";
+const B_UNIT: &str = "sisyphus-sync@b.service";
+
+fn durable_config(tmp: &Path) -> Config {
+    let (mut cfg, _, _) = systemd_config(
+        tmp,
+        r#"
+[presets.sync.timed]
+type = "shell_script"
+script = "/bin/true"
+interval = "1h"
+timeout = "1min"
+retry = 2
+retry_interval = "5min"
+
+[repos.a.sync]
+presets = ["timed"]
+
+[repos.b.sync]
+presets = ["timed"]
+timeout = "2min"
+"#,
+    );
+    cfg.scheduler.concurrent_limit = 1;
+    cfg
+}
+
+fn manager(cfg: &Config, fake: &Arc<FakeSystemdClient>) -> Arc<Manager> {
+    Manager::new_systemd(cfg.clone(), None, CliOverrides::default(), fake.clone()).unwrap()
+}
+
+fn saved_attempt(cfg: &Config) -> OutstandingLaunch {
+    load_checkpoint(cfg.scheduler.checkpoint.as_ref().unwrap())
+        .unwrap()
+        .unwrap()
+        .worker_info["a"]
+        .outstanding
+        .clone()
+        .unwrap()
+}
+
+fn expire_saved_deadline(cfg: &Config) {
+    let path = cfg.scheduler.checkpoint.as_ref().unwrap();
+    let mut ckpt = load_checkpoint(path).unwrap().unwrap();
+    let out = ckpt
+        .worker_info
+        .get_mut("a")
+        .unwrap()
+        .outstanding
+        .as_mut()
+        .unwrap();
+    out.deadline = Some(Utc::now() - ChronoDuration::seconds(1));
+    save_checkpoint(path, &ckpt).unwrap();
+}
+
+#[test]
+fn invalid_checkpoint_blocks_startup_for_both_backends() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = durable_config(tmp.path());
+    let path = cfg.scheduler.checkpoint.as_ref().unwrap();
+    let fake = Arc::new(FakeSystemdClient::new());
+    for unreadable in [false, true] {
+        if unreadable {
+            fs::remove_file(path).unwrap();
+            fs::create_dir(path).unwrap();
+        } else {
+            fs::write(path, "bad checkpoint").unwrap();
+        }
+        assert!(
+            Manager::new_systemd(cfg.clone(), None, CliOverrides::default(), fake.clone())
+                .err()
+                .unwrap()
+                .contains("failed to load checkpoint")
+        );
+        let mut local = cfg.clone();
+        local.executor.backend = Backend::Local;
+        assert!(Manager::try_new_local(local, None, CliOverrides::default()).is_err());
+    }
+    assert!(fake.started_units().is_empty());
+}
+
+#[tokio::test]
+async fn failed_checkpoint_blocks_launch_and_record_ack_even_on_duplicate() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = durable_config(tmp.path());
+    cfg.repos.truncate(1);
+    let path = cfg.scheduler.checkpoint.as_ref().unwrap();
+    let runs = cfg.executor.systemd.runs_dir.as_ref().unwrap();
+    let fake = Arc::new(FakeSystemdClient::new());
+    let mgr = manager(&cfg, &fake);
+    // A directory at the target reliably makes rename fail, including as root.
+    fs::create_dir(path).unwrap();
+    assert!(mgr.reconcile_once().await.is_err());
+    assert!(fake.started_units().is_empty());
+    fs::remove_dir(path).unwrap();
+    mgr.reconcile_once().await.unwrap();
+    let inv = fake.unit_invocation_id(A_UNIT).unwrap();
+    fake.finish_unit(A_UNIT, "success", "exited", 0, false);
+    let rec = make_record(
+        &inv,
+        A_UNIT,
+        "a",
+        "a",
+        "success",
+        "exited",
+        0,
+        Outcome::Success,
+    );
+    let file = write_record(runs, &rec).unwrap();
+    fs::remove_file(path).unwrap();
+    fs::create_dir(path).unwrap();
+    for _ in 0..2 {
+        assert!(mgr.reconcile_once().await.is_err());
+        assert!(file.exists());
+        assert_eq!(mgr.metrics().success_sync_count("a"), 1);
+    }
+    assert!(
+        mgr.metrics()
+            .encode_text()
+            .unwrap()
+            .contains("sisyphus_checkpoint_write_failures_total 3")
+    );
+    fs::remove_dir(path).unwrap();
+    mgr.reconcile_once().await.unwrap();
+    assert!(!file.exists());
+    assert!(
+        load_checkpoint(path).unwrap().unwrap().worker_info["a"]
+            .consumed_invocations
+            .contains(&inv)
+    );
+    write_record(runs, &rec).unwrap();
+    let restarted = manager(&cfg, &fake);
+    restarted.reconcile_once().await.unwrap();
+    assert!(!file.exists());
+    assert_eq!(restarted.metrics().success_sync_count("a"), 0);
+}
+
+#[tokio::test]
+async fn manual_trigger_upgrades_already_queued_schedule_without_retry() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = durable_config(tmp.path());
+    let fake = Arc::new(FakeSystemdClient::new());
+    let mgr = manager(&cfg, &fake);
+    mgr.reconcile_once().await.unwrap();
+    assert!(mgr.trigger_worker("b", false).await.unwrap().queued);
+    assert_eq!(mgr.detail().pending_queue, ["b"]);
+    fake.finish_unit(A_UNIT, "success", "exited", 0, true);
+    mgr.reconcile_once().await.unwrap();
+    assert_eq!(fake.started_units(), [A_UNIT, B_UNIT]);
+    fake.finish_unit(B_UNIT, "exit-code", "exited", 1, true);
+    mgr.reconcile_once().await.unwrap();
+    assert!(!mgr.get_worker("b").unwrap().retrying);
+    assert_eq!(mgr.metrics().fail_sync_count("b"), 1);
+}
+
+#[tokio::test]
+async fn draining_attempt_reserves_slot_after_restart_until_timeout_completion() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = durable_config(tmp.path());
+    let fake = Arc::new(FakeSystemdClient::new());
+    let mgr = manager(&cfg, &fake);
+    mgr.reconcile_once().await.unwrap();
+    cfg.repos.remove(0);
+    assert_eq!(mgr.reload_config(cfg.clone()).await.unwrap().draining, 1);
+    drop(mgr);
+    let restarted = manager(&cfg, &fake);
+    restarted.reconcile_once().await.unwrap();
+    assert_eq!(restarted.detail().active_workers, 1);
+    assert!(restarted.get_worker("a").is_none());
+    assert_eq!(restarted.detail().pending_queue, ["b"]);
+    drop(restarted);
+    expire_saved_deadline(&cfg);
+    let restarted = manager(&cfg, &fake);
+    restarted.reconcile_once().await.unwrap();
+    assert_eq!(fake.stopped_units(), [A_UNIT]);
+    assert_eq!(fake.started_units(), [A_UNIT]);
+    assert_eq!(saved_attempt(&cfg).stop_reason, Some(StopReason::Timeout));
+    restarted.reconcile_once().await.unwrap();
+    assert_eq!(fake.started_units(), [A_UNIT, B_UNIT]);
+    assert_eq!(restarted.detail().active_workers, 1);
+    let saved = load_checkpoint(cfg.scheduler.checkpoint.as_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(!saved.worker_info.contains_key("a"));
+}
+
+#[tokio::test]
+async fn deadlines_survive_reload_restart_exit_143_and_failed_persistence() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = durable_config(tmp.path());
+    assert_eq!(cfg.repos[1].sync.timeout, Some(TimeSpan::from_secs(120)));
+    let fake = Arc::new(FakeSystemdClient::new());
+    let mgr = manager(&cfg, &fake);
+    mgr.reconcile_once().await.unwrap();
+    let original = saved_attempt(&cfg);
+    assert_eq!(original.timeout, Some(TimeSpan::from_secs(60)));
+    assert_eq!(
+        original.deadline,
+        fake.with_state(|st| st.units[A_UNIT]
+            .start_time
+            .map(|s| s + ChronoDuration::seconds(60)))
+    );
+    cfg.repos[0].sync.timeout = None;
+    mgr.reload_config(cfg.clone()).await.unwrap();
+    assert_eq!(saved_attempt(&cfg), original);
+    drop(mgr);
+    expire_saved_deadline(&cfg);
+    let mgr = manager(&cfg, &fake);
+    let path = cfg.scheduler.checkpoint.as_ref().unwrap();
+    fs::remove_file(path).unwrap();
+    fs::create_dir(path).unwrap();
+    assert!(mgr.reconcile_once().await.is_err());
+    assert!(fake.stopped_units().is_empty());
+    fs::remove_dir(path).unwrap();
+    mgr.reconcile_once().await.unwrap();
+    assert_eq!(fake.stopped_units(), [A_UNIT]);
+    assert_eq!(saved_attempt(&cfg).stop_reason, Some(StopReason::Timeout));
+    assert_eq!(mgr.detail().active_workers, 1);
+    assert_eq!(fake.started_units(), [A_UNIT]);
+    drop(mgr);
+    let inv = original.invocation_id.unwrap();
+    fake.unload_unit(A_UNIT);
+    write_record(
+        cfg.executor.systemd.runs_dir.as_ref().unwrap(),
+        &make_record(
+            &inv,
+            A_UNIT,
+            "a",
+            "a",
+            "success",
+            "exited",
+            143,
+            Outcome::Canceled,
+        ),
+    )
+    .unwrap();
+    let recovered = manager(&cfg, &fake);
+    recovered.reconcile_once().await.unwrap();
+    let detail = recovered.get_worker("a").unwrap();
+    assert_eq!(detail.last_outcome, Some(Outcome::Timeout));
+    assert!(detail.retrying);
+    assert_eq!(detail.current_attempt, 1);
+    assert_eq!(fake.started_units(), [A_UNIT, B_UNIT]);
+}
+
+#[tokio::test]
+async fn finished_while_down_precedes_expired_deadline_and_persisted_stop() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = durable_config(tmp.path());
+    cfg.repos.truncate(1);
+    let fake = Arc::new(FakeSystemdClient::new());
+    let mgr = manager(&cfg, &fake);
+    mgr.reconcile_once().await.unwrap();
+    let inv = fake.unit_invocation_id(A_UNIT).unwrap();
+    drop(mgr);
+    fake.finish_unit(A_UNIT, "success", "exited", 0, false);
+    let mut rec = make_record(
+        &inv,
+        A_UNIT,
+        "a",
+        "a",
+        "success",
+        "exited",
+        0,
+        Outcome::Success,
+    );
+    let path = cfg.scheduler.checkpoint.as_ref().unwrap();
+    let mut ckpt = load_checkpoint(path).unwrap().unwrap();
+    let out = ckpt
+        .worker_info
+        .get_mut("a")
+        .unwrap()
+        .outstanding
+        .as_mut()
+        .unwrap();
+    let now = Utc::now();
+    out.requested_at = now - ChronoDuration::minutes(3);
+    out.deadline = Some(now - ChronoDuration::minutes(2));
+    rec.finish_time = now - ChronoDuration::minutes(1);
+    rec.start_time = Some(out.requested_at);
+    // The record arrives late; actual exit was before a racing stop request.
+    out.stop_reason = Some(StopReason::Timeout);
+    out.stop_requested_at = Some(now);
+    save_checkpoint(path, &ckpt).unwrap();
+    write_record(cfg.executor.systemd.runs_dir.as_ref().unwrap(), &rec).unwrap();
+    let recovered = manager(&cfg, &fake);
+    recovered.reconcile_once().await.unwrap();
+    assert_eq!(
+        recovered.get_worker("a").unwrap().last_outcome,
+        Some(Outcome::Success)
+    );
+    assert!(fake.stopped_units().is_empty());
+}
+
+#[tokio::test]
+async fn expired_invocation_must_not_stop_replacement() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = durable_config(tmp.path());
+    cfg.repos.truncate(1);
+    let fake = Arc::new(FakeSystemdClient::new());
+    let mgr = manager(&cfg, &fake);
+    mgr.reconcile_once().await.unwrap();
+    drop(mgr);
+    let path = cfg.scheduler.checkpoint.as_ref().unwrap();
+    let mut ckpt = load_checkpoint(path).unwrap().unwrap();
+    let out = ckpt
+        .worker_info
+        .get_mut("a")
+        .unwrap()
+        .outstanding
+        .as_mut()
+        .unwrap();
+    out.deadline = Some(Utc::now());
+    out.stop_reason = Some(StopReason::Timeout);
+    let old = out.invocation_id.clone().unwrap();
+    save_checkpoint(path, &ckpt).unwrap();
+    fake.insert_running_unit(A_UNIT, Some("replacement"));
+    let recovered = manager(&cfg, &fake);
+    recovered.reconcile_once().await.unwrap();
+    assert!(fake.stopped_units().is_empty());
+    assert_eq!(recovered.detail().active_workers, 1);
+    assert_eq!(fake.started_units(), [A_UNIT]);
+    write_record(
+        cfg.executor.systemd.runs_dir.as_ref().unwrap(),
+        &make_record(
+            &old,
+            A_UNIT,
+            "a",
+            "a",
+            "success",
+            "exited",
+            143,
+            Outcome::Canceled,
+        ),
+    )
+    .unwrap();
+    recovered.reconcile_once().await.unwrap();
+    assert_eq!(recovered.detail().active_workers, 1);
+    let replacement = saved_attempt(&cfg);
+    assert_eq!(replacement.invocation_id.as_deref(), Some("replacement"));
+    assert_eq!(replacement.stop_reason, None);
+    assert!(!replacement.scheduled);
+    assert!(fake.stopped_units().is_empty());
+}
+
+#[tokio::test]
+async fn deadline_falls_back_to_requested_at_and_replays_stop_after_crash() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = durable_config(tmp.path());
+    let fake = Arc::new(FakeSystemdClient::new());
+    let mgr = manager(&cfg, &fake);
+    fake.insert_running_unit(A_UNIT, None);
+    fake.with_state(|st| st.units.get_mut(A_UNIT).unwrap().start_time = None);
+    mgr.reconcile_once().await.unwrap();
+    let path = cfg.scheduler.checkpoint.as_ref().unwrap();
+    let mut ckpt = load_checkpoint(path).unwrap().unwrap();
+    let out = ckpt
+        .worker_info
+        .get_mut("a")
+        .unwrap()
+        .outstanding
+        .as_mut()
+        .unwrap();
+    assert_eq!(
+        out.deadline,
+        Some(out.requested_at + ChronoDuration::minutes(1))
+    );
+    out.stop_reason = Some(StopReason::Timeout);
+    out.stop_requested_at = Some(Utc::now());
+    save_checkpoint(path, &ckpt).unwrap();
+    drop(mgr);
+    let restarted = manager(&cfg, &fake);
+    restarted.reconcile_once().await.unwrap();
+    assert_eq!(fake.stopped_units(), [A_UNIT]);
+    restarted.reconcile_once().await.unwrap();
+    let detail = restarted.get_worker("a").unwrap();
+    assert_eq!(detail.last_outcome, Some(Outcome::Timeout));
+    assert!(!detail.retrying, "adopted launches remain manual");
+}
+
+#[tokio::test]
+async fn reload_prunes_disabled_worker_but_keeps_unchanged_counters() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = durable_config(tmp.path());
+    let fake = Arc::new(FakeSystemdClient::new());
+    let mgr = manager(&cfg, &fake);
+    mgr.reconcile_once().await.unwrap();
+    fake.finish_unit(A_UNIT, "success", "exited", 0, true);
+    mgr.reconcile_once().await.unwrap();
+    fake.finish_unit(B_UNIT, "success", "exited", 0, true);
+    mgr.reconcile_once().await.unwrap();
+    cfg.repos[0].disabled = true;
+    cfg.log_level = LogLevel::Debug;
+    cfg.executor.systemd.stop_on_exit = true;
+    cfg.executor.systemd.record_missing_grace = TimeSpan::from_secs(30);
+    let result = mgr.reload_config(cfg).await.unwrap();
+    for field in ["log_level", "stop_on_exit", "record_missing_grace"] {
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|w| w.contains(field) && w.contains("restart required"))
+        );
+    }
+    let text = mgr.metrics().encode_text().unwrap();
+    assert!(!text.contains(r#"worker="a""#));
+    assert!(text.contains(r#"success_sync{worker="b"} 1"#));
+}
+
+async fn wait_until(condition: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("condition not reached");
+}
+
+#[tokio::test]
+async fn stream_closure_resubscribes_and_relists_then_reload_resets_poll_timer() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = durable_config(tmp.path());
+    cfg.scheduler.poll_interval = TimeSpan::from_secs(120);
+    cfg.repos.truncate(1);
+    let fake = Arc::new(FakeSystemdClient::new());
+    let mgr = manager(&cfg, &fake);
+    let (shutdown, rx) = watch::channel(false);
+    let task = tokio::spawn({
+        let mgr = mgr.clone();
+        async move { mgr.run(rx).await }
+    });
+    wait_until(|| fake.with_state(|st| !st.subscribers.is_empty())).await;
+    fake.with_state(|st| st.subscribers.clear());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        fake.with_state(|st| st.subscribers.is_empty()),
+        "reconnect should back off"
+    );
+    fake.finish_unit(A_UNIT, "success", "exited", 0, true);
+    wait_until(|| {
+        fake.with_state(|st| !st.subscribers.is_empty())
+            && mgr.metrics().success_sync_count("a") == 1
+    })
+    .await;
+    // Count periodic reconciles, not just the immediate reload wakeup.
+    cfg.scheduler.poll_interval = TimeSpan::from_micros(25_000);
+    mgr.reload_config(cfg).await.unwrap();
+    for _ in 0..3 {
+        fake.push_list_hook(|_| {});
+    }
+    wait_until(|| fake.with_state(|st| st.list_hooks.is_empty())).await;
+    shutdown.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_attempt_deadline_and_shutdown_reap_children() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = durable_config(tmp.path());
+    cfg.executor.backend = Backend::Local;
+    cfg.scheduler.poll_interval = TimeSpan::from_secs(120);
+    for r in &mut cfg.repos {
+        r.sync.script = Some("sleep 60".to_owned());
+        r.sync.retry = Some(1);
+    }
+    cfg.repos[0].sync.timeout = Some(TimeSpan::from_micros(200_000));
+    let mgr = Manager::try_new_local(cfg.clone(), None, CliOverrides::default()).unwrap();
+    let (shutdown, rx) = watch::channel(false);
+    let task = tokio::spawn({
+        let mgr = mgr.clone();
+        async move { mgr.run(rx).await }
+    });
+    wait_until(|| mgr.get_worker("a").unwrap().running).await;
+    let out = saved_attempt(&cfg);
+    assert_eq!(
+        out.deadline,
+        mgr.get_worker("a")
+            .unwrap()
+            .current_start_time
+            .map(|start| start + ChronoDuration::milliseconds(200))
+    );
+    wait_until(|| mgr.get_worker("b").unwrap().running).await;
+    assert_eq!(
+        mgr.get_worker("a").unwrap().last_outcome,
+        Some(Outcome::Timeout)
+    );
+    shutdown.send(true).unwrap();
+    task.await.unwrap();
+    assert_eq!(mgr.detail().active_workers, 0);
+    assert_eq!(
+        mgr.get_worker("b").unwrap().last_outcome,
+        Some(Outcome::Canceled)
+    );
 }

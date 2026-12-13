@@ -5,12 +5,21 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sisyphus_schema::config::TimeSpan;
 use thiserror::Error;
 
 use crate::systemd::Outcome;
 
 /// Maximum number of recently consumed invocation IDs retained per worker for deduplication.
 pub const MAX_CONSUMED_INVOCATIONS: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StopReason {
+    Operator,
+    Timeout,
+    Shutdown,
+}
 
 /// Persisted reservation for an active or in-flight systemd launch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,7 +32,75 @@ pub struct OutstandingLaunch {
     #[serde(default)]
     pub stop_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<StopReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_requested_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<TimeSpan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing_since: Option<DateTime<Utc>>,
+}
+
+impl OutstandingLaunch {
+    pub(crate) fn new(
+        requested_at: DateTime<Utc>,
+        scheduled: bool,
+        attempt: u32,
+        timeout: Option<TimeSpan>,
+    ) -> Self {
+        Self {
+            invocation_id: None,
+            requested_at,
+            scheduled,
+            attempt,
+            timeout,
+            deadline: None,
+            stop_requested: false,
+            stop_reason: None,
+            stop_requested_at: None,
+            missing_since: None,
+        }
+    }
+
+    pub(crate) fn observe_start(&mut self, started: Option<DateTime<Utc>>) {
+        let Some(timeout) = self.timeout else { return };
+        let budget = timeout.to_chrono_duration();
+        let fallback = self.requested_at.checked_add_signed(budget);
+        // Only refine a provisional deadline. Once the actual start has
+        // been observed, a restart or later observation cannot reset it.
+        if self.deadline.is_none() || self.deadline == fallback {
+            self.deadline = started
+                .and_then(|at| at.checked_add_signed(budget))
+                .or(fallback);
+        }
+    }
+
+    pub(crate) fn reason(&self) -> Option<StopReason> {
+        // v0.0.4 only recorded operator cancellation as a boolean.
+        self.stop_reason
+            .or(self.stop_requested.then_some(StopReason::Operator))
+    }
+
+    pub(crate) fn request_stop(&mut self, reason: StopReason) {
+        if self.reason().is_none() {
+            self.stop_requested = true;
+            self.stop_reason = Some(reason);
+            self.stop_requested_at = Some(Utc::now());
+        }
+    }
+
+    pub(crate) fn outcome(&self, actual: Outcome, finished: DateTime<Utc>) -> Outcome {
+        if self.stop_requested_at.is_some_and(|t| finished < t) {
+            return actual;
+        }
+        match self.reason() {
+            Some(StopReason::Timeout) => Outcome::Timeout,
+            Some(StopReason::Operator | StopReason::Shutdown) => Outcome::Canceled,
+            None => actual,
+        }
+    }
 }
 
 /// Per-worker persisted checkpoint entry.
@@ -68,7 +145,6 @@ fn is_zero_u32(v: &u32) -> bool {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Checkpoint {
-    #[serde(default)]
     pub worker_info: BTreeMap<String, WorkerCheckpoint>,
 }
 
@@ -249,7 +325,11 @@ mod tests {
                     requested_at: now,
                     scheduled: true,
                     attempt: 1,
-                    stop_requested: false,
+                    timeout: Some(TimeSpan::from_secs(60)),
+                    deadline: Some(now),
+                    stop_reason: Some(StopReason::Timeout),
+                    stop_requested: true,
+                    stop_requested_at: Some(now),
                     missing_since: None,
                 }),
                 consumed_invocations: vec!["inv-1".to_owned()],
@@ -259,6 +339,34 @@ mod tests {
         save_checkpoint(&path, &ckpt).unwrap();
         let loaded = load_checkpoint(&path).unwrap().unwrap();
         assert_eq!(loaded, ckpt);
+    }
+
+    #[test]
+    fn legacy_outstanding_and_storage_errors() {
+        let old: OutstandingLaunch = serde_json::from_str(
+            r#"{
+            "requested_at":"2026-11-21T10:00:00Z", "scheduled":true,
+            "attempt":1, "stop_requested":true
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(old.reason(), Some(StopReason::Operator));
+        assert_eq!(old.timeout, None);
+        assert_eq!(old.deadline, None);
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("checkpoint.json");
+        assert!(load_checkpoint(&path).unwrap().is_none());
+        assert!(matches!(
+            load_checkpoint(tmp.path()),
+            Err(CheckpointError::Io { .. })
+        ));
+        for invalid in ["{", "{}"] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(matches!(
+                load_checkpoint(&path),
+                Err(CheckpointError::Json { .. })
+            ));
+        }
     }
 
     #[test]
