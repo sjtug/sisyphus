@@ -79,6 +79,96 @@ fn invalid_fixtures_are_rejected() {
 }
 
 #[test]
+fn template_args_use_merged_fields_even_with_same_named_params() {
+    let cfg = Config::from_kdl_str(
+        r#"
+template "copy" {
+    param "source"
+    param "path"
+    sync script="/bin/true" interval="1h" source="{source}" path="{path}" {
+        args "{source}" "{path}"
+        append-args "{source}:{path}"
+    }
+}
+(copy)repo "demo" source="original" path="/old" {
+    sync source="override" path="/new/{name}"
+}
+"#,
+    )
+    .unwrap();
+    let sync = &cfg.find_repo("demo").unwrap().sync;
+    assert_eq!(sync.args, ["override", "/new/demo", "override:/new/demo"]);
+}
+
+#[test]
+fn template_args_unescape_once_without_expanding_inserted_values() {
+    let cfg = Config::from_kdl_str(
+        r#"
+template "copy" {
+    param "source"
+    param "path"
+    param "label"
+    sync script="/bin/true" interval="1h" source="upstream:{source}" path="/srv/{path}" {
+        args "{{source}}" "{{{path}}}" "{label}"
+        append-args "{source}" "{{path}}"
+    }
+}
+(copy)repo "demo" source="{path}" path="{name}" label="{source}:{{path}}"
+"#,
+    )
+    .unwrap();
+    let sync = &cfg.find_repo("demo").unwrap().sync;
+    assert_eq!(sync.source.as_deref(), Some("upstream:{path}"));
+    assert_eq!(sync.path.as_deref(), Some("/srv/{name}"));
+    assert_eq!(
+        sync.args,
+        [
+            "{source}",
+            "{/srv/{name}}",
+            "{source}:{{path}}",
+            "upstream:{path}",
+            "{path}"
+        ]
+    );
+}
+
+#[test]
+fn template_args_cannot_fall_back_to_param_after_source_is_cleared() {
+    let err = Config::from_kdl_str(
+        r#"
+template "copy" {
+    param "source"
+    sync script="/bin/true" interval="1h" source="{source}" {
+        append-args "{source}"
+    }
+}
+(copy)repo "demo" source="original" { sync source=#null }
+"#,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("references '{source}' but `sync.source` is not set"),
+        "{err}"
+    );
+}
+
+#[test]
+fn unused_template_reports_placeholder_errors() {
+    for (arg, expected) in [
+        ("{", "unterminated '{' placeholder"),
+        ("}", "unmatched '}'"),
+        ("{a{b}", "nested '{' inside placeholder"),
+        ("{}", "empty placeholder '{}' is not allowed"),
+        ("{other}", "unknown placeholder '{other}'"),
+    ] {
+        let kdl = format!(r#"template "unused" {{ sync {{ args "{arg}" }} }}"#);
+        let err = Config::from_kdl_str(&kdl).unwrap_err();
+        assert!(err.to_string().contains(expected), "{arg:?}: {err}");
+    }
+}
+
+#[test]
 fn example_config_parses_cleanly() {
     let path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/sisyphus-schema/config.example.kdl");

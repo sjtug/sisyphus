@@ -6,19 +6,60 @@ use super::ConfigError;
 use super::raw::{MirrorzLayer, Patch, RawTemplateConfig, ServeLayer, SyncLayer};
 use super::{ScalarValue, ShowHidden};
 
-/// Escapes `{` and `}` as `{{` and `}}` so a caller-supplied literal value
-/// interpolated into a Phase-C field (`path`, `args`, `append-args`) is never
-/// re-interpreted as a placeholder during Phase C.
-fn escape_braces(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
+enum Pass {
+    Validate,
+    Substitute { preserve_escapes: bool },
+    Interpolate,
+}
+
+/// Scan only the original input. Each pass decides how to resolve a placeholder;
+/// text written by the callback is never scanned again within this pass.
+fn scan_placeholders(
+    ctx: &str,
+    input: &str,
+    pass: Pass,
+    mut placeholder: impl FnMut(&str, &mut String) -> Result<(), ConfigError>,
+) -> Result<String, ConfigError> {
+    let validating = matches!(pass, Pass::Validate);
+    let mut out = String::with_capacity(if validating { 0 } else { input.len() });
+    let mut chars = input.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
         match ch {
-            '{' => out.push_str("{{"),
-            '}' => out.push_str("}}"),
-            other => out.push(other),
+            '{' | '}' if chars.next_if(|&(_, next)| next == ch).is_some() => match pass {
+                Pass::Validate => {}
+                Pass::Substitute {
+                    preserve_escapes: true,
+                } => out.extend([ch, ch]),
+                _ => out.push(ch),
+            },
+            '{' => {
+                let Some((end, brace)) = chars.find(|&(_, c)| matches!(c, '{' | '}')) else {
+                    let hint = if matches!(pass, Pass::Substitute { .. }) {
+                        ""
+                    } else {
+                        " (escape literal braces as '{{')"
+                    };
+                    return Err(ConfigError::Validation(format!(
+                        "{ctx}: unterminated '{{' placeholder{hint}"
+                    )));
+                };
+                if brace == '{' {
+                    return Err(ConfigError::Validation(format!(
+                        "{ctx}: nested '{{' inside placeholder"
+                    )));
+                }
+                placeholder(&input[i + 1..end], &mut out)?;
+            }
+            '}' => {
+                return Err(ConfigError::Validation(format!(
+                    "{ctx}: unmatched '}}' (escape literal braces as '}}}}')"
+                )));
+            }
+            _ if !validating => out.push(ch),
+            _ => {}
         }
     }
-    out
+    Ok(out)
 }
 
 /// Validates that every placeholder in a template string is known before any
@@ -29,75 +70,29 @@ pub(crate) fn validate_template_placeholders(
     declared_params: &IndexMap<String, Option<String>>,
     allow_phase_c_builtins: bool,
 ) -> Result<(), ConfigError> {
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '{' => {
-                if chars.peek() == Some(&'{') {
-                    chars.next();
-                    continue;
-                }
-                let mut key = String::new();
-                let mut closed = false;
-                for c in chars.by_ref() {
-                    if c == '}' {
-                        closed = true;
-                        break;
-                    }
-                    if c == '{' {
-                        return Err(ConfigError::Validation(format!(
-                            "{ctx}: nested '{{' inside placeholder"
-                        )));
-                    }
-                    key.push(c);
-                }
-                if !closed {
-                    return Err(ConfigError::Validation(format!(
-                        "{ctx}: unterminated '{{' placeholder (escape literal braces as '{{{{')"
-                    )));
-                }
-                if key.is_empty() {
-                    return Err(ConfigError::Validation(format!(
-                        "{ctx}: empty placeholder '{{}}' is not allowed"
-                    )));
-                }
-                let is_known = key == "name"
-                    || declared_params.contains_key(&key)
-                    || (allow_phase_c_builtins && matches!(key.as_str(), "source" | "path"));
-                if !is_known {
-                    return Err(ConfigError::Validation(format!(
-                        "{ctx}: unknown placeholder '{{{key}}}'"
-                    )));
-                }
-            }
-            '}' => {
-                if chars.peek() == Some(&'}') {
-                    chars.next();
-                    continue;
-                }
-                return Err(ConfigError::Validation(format!(
-                    "{ctx}: unmatched '}}' (escape literal braces as '}}}}')"
-                )));
-            }
-            _ => {}
+    scan_placeholders(ctx, input, Pass::Validate, |key, _| {
+        if key.is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "{ctx}: empty placeholder '{{}}' is not allowed"
+            )));
         }
-    }
+        let is_known = key == "name"
+            || declared_params.contains_key(key)
+            || (allow_phase_c_builtins && matches!(key, "source" | "path"));
+        if !is_known {
+            return Err(ConfigError::Validation(format!(
+                "{ctx}: unknown placeholder '{{{key}}}'"
+            )));
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
 /// Single-pass template substitution (Phase A).
-///
-/// - When `for_phase_c_field` is `true` (`sync.path`, `serve.path`, `sync.args`,
-///   `sync.append-args`):
-///   - `{{` / `}}` are preserved for Phase C to unescape once.
-///   - `{name}` and declared `{param}` values are inserted with braces escaped so
-///     Phase C never re-expands caller-supplied text.
-///   - Unbound `{source}` / `{path}` placeholders are preserved for Phase C when
-///     `allow_phase_c_builtins` is `true`.
-/// - When `for_phase_c_field` is `false` (all other template fields, e.g.
-///   `serve.target`, `sync.source`, `sync.interval`, `sync.env`, `mirrorz.*`):
-///   - `{{` -> `{`, `}}` -> `}` (single-pass unescape).
-///   - `{name}` and declared `{param}` values are inserted verbatim (non-recursive).
+/// Paths and arguments preserve escapes and quote inserted braces for Phase C.
+/// Only arguments reserve `{source}` and `{path}` for the post-merge fields,
+/// even when the template declares parameters with those names.
 pub(crate) fn substitute_template_str(
     ctx: &str,
     input: &str,
@@ -105,80 +100,35 @@ pub(crate) fn substitute_template_str(
     for_phase_c_field: bool,
     allow_phase_c_builtins: bool,
 ) -> Result<String, ConfigError> {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '{' => {
-                if chars.peek() == Some(&'{') {
-                    chars.next();
-                    if for_phase_c_field {
-                        out.push_str("{{");
-                    } else {
-                        out.push('{');
-                    }
-                    continue;
-                }
-                let mut key = String::new();
-                let mut closed = false;
-                for c in chars.by_ref() {
-                    if c == '}' {
-                        closed = true;
-                        break;
-                    }
-                    if c == '{' {
-                        return Err(ConfigError::Validation(format!(
-                            "{ctx}: nested '{{' inside placeholder"
-                        )));
-                    }
-                    key.push(c);
-                }
-                if !closed {
-                    return Err(ConfigError::Validation(format!(
-                        "{ctx}: unterminated '{{' placeholder"
-                    )));
-                }
-                if let Some(val) = vars.get(&key) {
-                    if for_phase_c_field {
-                        out.push_str(&escape_braces(val));
-                    } else {
-                        out.push_str(val);
-                    }
-                } else if for_phase_c_field
-                    && allow_phase_c_builtins
-                    && matches!(key.as_str(), "source" | "path")
-                {
-                    out.push('{');
-                    out.push_str(&key);
-                    out.push('}');
-                } else {
-                    return Err(ConfigError::Validation(format!(
-                        "{ctx}: unknown placeholder '{{{key}}}'"
-                    )));
-                }
-            }
-            '}' => {
-                if chars.peek() == Some(&'}') {
-                    chars.next();
-                    if for_phase_c_field {
-                        out.push_str("}}");
-                    } else {
-                        out.push('}');
-                    }
-                    continue;
-                }
-                return Err(ConfigError::Validation(format!(
-                    "{ctx}: unmatched '}}' (escape literal braces as '}}}}')"
-                )));
-            }
-            other => out.push(other),
+    let pass = Pass::Substitute {
+        preserve_escapes: for_phase_c_field,
+    };
+    scan_placeholders(ctx, input, pass, |key, out| {
+        if for_phase_c_field && allow_phase_c_builtins && matches!(key, "source" | "path") {
+            out.push('{');
+            out.push_str(key);
+            out.push('}');
+            return Ok(());
         }
-    }
-    Ok(out)
+        let val = vars.get(key).ok_or_else(|| {
+            ConfigError::Validation(format!("{ctx}: unknown placeholder '{{{key}}}'"))
+        })?;
+        if for_phase_c_field {
+            for ch in val.chars() {
+                if matches!(ch, '{' | '}') {
+                    out.push(ch);
+                }
+                out.push(ch);
+            }
+        } else {
+            out.push_str(val);
+        }
+        Ok(())
+    })
 }
 
 /// Post-merge scoped interpolation (Phase C) for `sync.path`, `serve.path`,
-/// and `sync.args`.
+/// and combined `sync.args` / `sync.append-args`.
 pub(crate) fn interpolate_scoped_str(
     ctx: &str,
     input: &str,
@@ -187,79 +137,30 @@ pub(crate) fn interpolate_scoped_str(
     source: Option<&str>,
     path: Option<&str>,
 ) -> Result<String, ConfigError> {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '{' => {
-                if chars.peek() == Some(&'{') {
-                    chars.next();
-                    out.push('{');
-                    continue;
-                }
-                let mut key = String::new();
-                let mut closed = false;
-                for c in chars.by_ref() {
-                    if c == '}' {
-                        closed = true;
-                        break;
-                    }
-                    if c == '{' {
-                        return Err(ConfigError::Validation(format!(
-                            "{ctx}: nested '{{' inside placeholder"
-                        )));
-                    }
-                    key.push(c);
-                }
-                if !closed {
-                    return Err(ConfigError::Validation(format!(
-                        "{ctx}: unterminated '{{' placeholder (escape literal braces as '{{{{')"
-                    )));
-                }
-                match key.as_str() {
-                    "name" => out.push_str(name),
-                    "source" if allow_source_and_path => {
-                        let Some(src) = source else {
-                            return Err(ConfigError::Validation(format!(
-                                "{ctx}: references '{{source}}' but `sync.source` is not set"
-                            )));
-                        };
-                        out.push_str(src);
-                    }
-                    "path" if allow_source_and_path => {
-                        let Some(p) = path else {
-                            return Err(ConfigError::Validation(format!(
-                                "{ctx}: references '{{path}}' but `sync.path` is not set"
-                            )));
-                        };
-                        out.push_str(p);
-                    }
-                    _ => {
-                        let allowed = if allow_source_and_path {
-                            "{name}, {source}, {path}"
-                        } else {
-                            "{name}"
-                        };
-                        return Err(ConfigError::Validation(format!(
-                            "{ctx}: unknown placeholder '{{{key}}}' (allowed: {allowed})"
-                        )));
-                    }
-                }
-            }
-            '}' => {
-                if chars.peek() == Some(&'}') {
-                    chars.next();
-                    out.push('}');
-                    continue;
-                }
+    scan_placeholders(ctx, input, Pass::Interpolate, |key, out| {
+        let value = match key {
+            "name" => Some(name),
+            "source" if allow_source_and_path => source,
+            "path" if allow_source_and_path => path,
+            _ => {
+                let allowed = if allow_source_and_path {
+                    "{name}, {source}, {path}"
+                } else {
+                    "{name}"
+                };
                 return Err(ConfigError::Validation(format!(
-                    "{ctx}: unmatched '}}' (escape literal braces as '}}}}')"
+                    "{ctx}: unknown placeholder '{{{key}}}' (allowed: {allowed})"
                 )));
             }
-            other => out.push(other),
-        }
-    }
-    Ok(out)
+        };
+        let value = value.ok_or_else(|| {
+            ConfigError::Validation(format!(
+                "{ctx}: references '{{{key}}}' but `sync.{key}` is not set"
+            ))
+        })?;
+        out.push_str(value);
+        Ok(())
+    })
 }
 
 #[derive(Debug, Clone)]
