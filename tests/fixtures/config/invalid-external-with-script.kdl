@@ -1,0 +1,2 @@
+template "e" { sync external }
+(e)repo "a" { sync script="/bin/true" interval="1h" }

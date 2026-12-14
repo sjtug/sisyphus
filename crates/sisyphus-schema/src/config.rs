@@ -1,20 +1,29 @@
-mod raw;
+pub(crate) mod raw;
 pub mod size;
+pub(crate) mod template;
 pub mod time;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::de::{self, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::systemd::{NamingError, unit_name, validate_template};
 
-use self::raw::{RawConfig, RawRepoConfig, ServePreset, SyncPreset};
+use self::raw::{
+    MirrorzLayer, Patch, RawConfig, RawRepoConfig, RawRuntimeConfig, RawTemplateConfig, ServeLayer,
+    SyncLayer, parse_kdl_into,
+};
 pub use self::size::{SizeParseError, parse_human_size};
+use self::template::{
+    ResolvedTemplateChain, instantiate_mirrorz_layer, instantiate_serve_layer,
+    instantiate_sync_layer, interpolate_scoped_str, resolve_template_chains,
+    substitute_template_str,
+};
 pub use self::time::{
     CalendarSpec, CalendarTimezone, SyncInterval, TimeParseError, TimeSpan, format_time_span,
     parse_calendar_spec, parse_sync_interval, parse_time_span,
@@ -27,11 +36,11 @@ pub const DEFAULT_PUBLIC_API_LISTEN: &str = ":7001";
 pub const DEFAULT_SYSTEMD_UNIT_TEMPLATE: &str = "sisyphus-sync@.service";
 pub const DEFAULT_SYSTEMD_SLICE: &str = "sisyphus-sync.slice";
 pub const DEFAULT_RECORD_MISSING_GRACE: TimeSpan = TimeSpan::from_secs(30);
-pub const DEFAULT_RETRY: u32 = 3;
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 pub const DEFAULT_RETRY_INTERVAL: TimeSpan = TimeSpan::from_secs(3);
 
 pub const RESERVED_ENV_KEYS: &[&str] = &["name", "path", "source", "config_json"];
-pub const STORAGE_ENV_KEYS: &[&str] = &["mirror_path", "apt_mirror_path", "tmp_path"];
+pub const STORAGE_ENV_KEYS: &[&str] = &["apt_mirror_path", "tmp_path", "state_dir"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DeclaredStoragePath {
@@ -48,8 +57,11 @@ pub enum ConfigError {
         source: std::io::Error,
     },
 
-    #[error("TOML syntax error: {0}")]
-    TomlSyntax(#[from] toml::de::Error),
+    #[error("KDL syntax error in {source_name}: {message}")]
+    KdlSyntax {
+        source_name: String,
+        message: String,
+    },
 
     #[error("config schema error at `{path}`: {message}")]
     Schema { path: String, message: String },
@@ -90,7 +102,7 @@ pub enum Backend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncType {
-    ShellScript,
+    Command,
     External,
 }
 
@@ -132,52 +144,6 @@ impl Default for ShowHidden {
     }
 }
 
-impl<'de> Deserialize<'de> for ShowHidden {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct ShowHiddenVisitor;
-
-        impl Visitor<'_> for ShowHiddenVisitor {
-            type Value = ShowHidden;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a boolean or a string")
-            }
-
-            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(ShowHidden::Bool(v))
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                if v.contains('\0') {
-                    return Err(E::custom("show_hidden must not contain NUL bytes"));
-                }
-                Ok(ShowHidden::Path(v.to_owned()))
-            }
-
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                if v.contains('\0') {
-                    return Err(E::custom("show_hidden must not contain NUL bytes"));
-                }
-                Ok(ShowHidden::Path(v))
-            }
-        }
-
-        deserializer.deserialize_any(ShowHiddenVisitor)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum ScalarValue {
@@ -188,97 +154,50 @@ pub enum ScalarValue {
 }
 
 impl ScalarValue {
-    /// Converts a scalar value to its `SISYPHUS_*` / `LUG_*` environment variable string.
-    ///
-    /// Returns `None` for `Bool(false)` so the variable is omitted (matching shell truthiness).
-    pub fn to_env_value(&self) -> Option<String> {
+    /// Renders a scalar value for `SISYPHUS_<key>` environment export:
+    /// - `true` -> `"1"`
+    /// - `false` -> `"0"`
+    /// - integers / finite floats -> decimal string
+    /// - strings -> verbatim
+    pub fn to_env_value(&self) -> String {
         match self {
-            Self::Bool(true) => Some("1".to_owned()),
-            Self::Bool(false) => None,
-            Self::Int(n) => Some(n.to_string()),
-            Self::Float(f) => Some(f.to_string()),
-            Self::Str(s) => Some(s.clone()),
+            ScalarValue::Bool(true) => "1".to_owned(),
+            ScalarValue::Bool(false) => "0".to_owned(),
+            ScalarValue::Int(v) => v.to_string(),
+            ScalarValue::Float(v) => v.to_string(),
+            ScalarValue::Str(s) => s.clone(),
         }
     }
 }
 
-impl<'de> Deserialize<'de> for ScalarValue {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct ScalarVisitor;
-
-        impl Visitor<'_> for ScalarVisitor {
-            type Value = ScalarValue;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a scalar value (bool, integer, finite float, or string)")
-            }
-
-            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(ScalarValue::Bool(v))
-            }
-
-            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(ScalarValue::Int(v))
-            }
-
-            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                i64::try_from(v)
-                    .map(ScalarValue::Int)
-                    .map_err(|_| E::custom(format!("integer {v} out of signed 64-bit range")))
-            }
-
-            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                if !v.is_finite() {
-                    return Err(E::custom("non-finite float is not allowed in sync.env"));
-                }
-                Ok(ScalarValue::Float(v))
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                if v.contains('\0') {
-                    return Err(E::custom("NUL byte is not allowed in sync.env value"));
-                }
-                Ok(ScalarValue::Str(v.to_owned()))
-            }
-
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                if v.contains('\0') {
-                    return Err(E::custom("NUL byte is not allowed in sync.env value"));
-                }
-                Ok(ScalarValue::Str(v))
-            }
+impl fmt::Display for ScalarValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ScalarValue::Bool(b) => write!(f, "{b}"),
+            ScalarValue::Int(i) => write!(f, "{i}"),
+            ScalarValue::Float(fl) => write!(f, "{fl}"),
+            ScalarValue::Str(s) => write!(f, "{s}"),
         }
-
-        deserializer.deserialize_any(ScalarVisitor)
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MirrorzConfig {
+    pub publish: bool,
+    pub upstream: Option<String>,
     pub url: Option<String>,
     pub link_to: Option<String>,
+}
+
+impl Default for MirrorzConfig {
+    fn default() -> Self {
+        Self {
+            publish: true,
+            upstream: None,
+            url: None,
+            link_to: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -329,9 +248,12 @@ pub struct ExecutorConfig {
 pub struct ResolvedSyncConfig {
     #[serde(rename = "type")]
     pub sync_type: SyncType,
+    pub enabled: bool,
     pub script: Option<String>,
+    pub args: Vec<String>,
     pub interval: Option<SyncInterval>,
-    pub retry: Option<u32>,
+    pub timeout: Option<TimeSpan>,
+    pub max_attempts: Option<u32>,
     pub retry_interval: Option<TimeSpan>,
     pub rlimit_mem: Option<String>,
     #[serde(skip_serializing)]
@@ -342,8 +264,8 @@ pub struct ResolvedSyncConfig {
 }
 
 impl ResolvedSyncConfig {
-    pub fn effective_retry(&self) -> u32 {
-        self.retry.unwrap_or(DEFAULT_RETRY)
+    pub fn effective_max_attempts(&self) -> u32 {
+        self.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS).max(1)
     }
 
     pub fn effective_retry_interval(&self) -> TimeSpan {
@@ -370,7 +292,6 @@ pub struct ResolvedServeConfig {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ResolvedRepo {
     pub name: String,
-    pub disabled: bool,
     pub hidden: bool,
     pub sync: ResolvedSyncConfig,
     pub serve: ResolvedServeConfig,
@@ -409,20 +330,16 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
-        Self::from_toml_str_with_overrides(input, &CliOverrides::default())
+    pub fn from_kdl_str(input: &str) -> Result<Self, ConfigError> {
+        Self::from_kdl_str_with_overrides(input, &CliOverrides::default())
     }
 
-    pub fn from_toml_str_with_overrides(
+    pub fn from_kdl_str_with_overrides(
         input: &str,
         overrides: &CliOverrides,
     ) -> Result<Self, ConfigError> {
-        let deserializer = toml::Deserializer::parse(input)?;
-        let raw: RawConfig =
-            serde_path_to_error::deserialize(deserializer).map_err(|err| ConfigError::Schema {
-                path: err.path().to_string(),
-                message: err.into_inner().message().to_owned(),
-            })?;
+        let mut raw = RawConfig::default();
+        parse_kdl_into("<inline>", input, &mut raw)?;
         resolve_and_validate(raw, overrides)
     }
 
@@ -430,12 +347,29 @@ impl Config {
         path: impl AsRef<Path>,
         overrides: &CliOverrides,
     ) -> Result<Self, ConfigError> {
-        let path = path.as_ref();
-        let content = fs::read_to_string(path).map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Self::from_toml_str_with_overrides(&content, overrides)
+        Self::load_files(&[path.as_ref()], overrides)
+    }
+
+    pub fn load_files<P: AsRef<Path>>(
+        paths: &[P],
+        overrides: &CliOverrides,
+    ) -> Result<Self, ConfigError> {
+        if paths.is_empty() {
+            return Err(ConfigError::Validation(
+                "at least one configuration file path is required".to_owned(),
+            ));
+        }
+        let mut raw = RawConfig::default();
+        for path in paths {
+            let p = path.as_ref();
+            let content = fs::read_to_string(p).map_err(|source| ConfigError::Io {
+                path: p.to_path_buf(),
+                source,
+            })?;
+            let label = p.display().to_string();
+            parse_kdl_into(&label, &content, &mut raw)?;
+        }
+        resolve_and_validate(raw, overrides)
     }
 
     pub fn resolved_repos(&self) -> &[ResolvedRepo] {
@@ -451,66 +385,55 @@ impl Config {
     }
 }
 
-fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Config, ConfigError> {
+/// Resolve runtime settings before catalog resolution, including CLI overrides.
+pub(crate) fn resolve_runtime(raw: RawRuntimeConfig, overrides: &CliOverrides) -> Config {
     let log_level = overrides
         .log_level
         .or(raw.log_level)
         .unwrap_or(LogLevel::Info);
 
     let poll_interval = raw.scheduler.poll_interval.unwrap_or(DEFAULT_POLL_INTERVAL);
-    if poll_interval.is_zero() {
-        return Err(ConfigError::Validation(
-            "`scheduler.poll_interval` must be > 0".to_owned(),
-        ));
-    }
-
     let concurrent_limit = raw
         .scheduler
         .concurrent_limit
         .unwrap_or(DEFAULT_CONCURRENT_LIMIT);
-    if concurrent_limit == 0 {
-        return Err(ConfigError::Validation(
-            "`scheduler.concurrent_limit` must be > 0".to_owned(),
-        ));
+    let mut checkpoint = None;
+    if let Some(patch) = raw.scheduler.checkpoint {
+        patch.apply_to(&mut checkpoint);
     }
-
-    let checkpoint = overrides.checkpoint.clone().or(raw.scheduler.checkpoint);
-    if let Some(cp) = &checkpoint {
-        validate_path("scheduler.checkpoint", cp)?;
+    if let Some(cp) = &overrides.checkpoint {
+        checkpoint = Some(cp.clone());
     }
 
     let metrics_listen = overrides
         .metrics_listen
         .clone()
-        .or_else(|| raw.metrics.listen.map(|l| l.0))
+        .or(raw.metrics.listen)
         .unwrap_or_else(|| vec![DEFAULT_METRICS_LISTEN.to_owned()]);
-    validate_listen_addrs("metrics.listen", &metrics_listen)?;
 
     let admin_listen = overrides
         .admin_api_listen
         .clone()
-        .or_else(|| raw.api.admin.listen.map(|l| l.0))
+        .or(raw.api.admin.listen)
         .unwrap_or_default();
-    validate_listen_addrs("api.admin.listen", &admin_listen)?;
 
-    let admin_unix_socket = overrides
-        .admin_unix_socket
-        .clone()
-        .or(raw.api.admin.unix_socket);
-    if let Some(sock) = &admin_unix_socket {
-        validate_path("api.admin.unix_socket", sock)?;
+    let mut admin_unix_socket = None;
+    if let Some(patch) = raw.api.admin.unix_socket {
+        patch.apply_to(&mut admin_unix_socket);
+    }
+    if let Some(sock) = &overrides.admin_unix_socket {
+        admin_unix_socket = Some(sock.clone());
     }
 
     let public_listen = if let Some(addrs) = &overrides.public_api_listen {
         addrs.clone()
     } else if let Some(addrs) = raw.api.public.listen {
-        addrs.0
+        addrs
     } else if !admin_listen.is_empty() || admin_unix_socket.is_some() {
         Vec::new()
     } else {
         vec![DEFAULT_PUBLIC_API_LISTEN.to_owned()]
     };
-    validate_listen_addrs("api.public.listen", &public_listen)?;
 
     let backend = overrides
         .backend
@@ -522,29 +445,22 @@ fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Conf
         .clone()
         .or(raw.executor.systemd.unit_template)
         .unwrap_or_else(|| DEFAULT_SYSTEMD_UNIT_TEMPLATE.to_owned());
-    reject_nul("executor.systemd.unit_template", &unit_template)?;
-    validate_template(&unit_template)?;
 
     let slice = overrides
         .systemd_slice
         .clone()
         .or(raw.executor.systemd.slice)
         .unwrap_or_else(|| DEFAULT_SYSTEMD_SLICE.to_owned());
-    validate_slice(&slice)?;
 
-    let runs_dir = overrides
-        .runs_dir
-        .clone()
-        .or(raw.executor.systemd.runs_dir)
-        .or_else(|| checkpoint.as_deref().map(derive_runs_dir));
-    if let Some(dir) = &runs_dir {
-        validate_path("executor.systemd.runs_dir", dir)?;
+    let mut runs_dir = None;
+    if let Some(patch) = raw.executor.systemd.runs_dir {
+        patch.apply_to(&mut runs_dir);
     }
-    if backend == Backend::Systemd && runs_dir.is_none() {
-        return Err(ConfigError::Validation(
-            "`executor.systemd.runs_dir` must be set (or derivable from `scheduler.checkpoint`) when `executor.backend = \"systemd\"`"
-                .to_owned(),
-        ));
+    if let Some(dir) = &overrides.runs_dir {
+        runs_dir = Some(dir.clone());
+    }
+    if runs_dir.is_none() {
+        runs_dir = checkpoint.as_deref().map(derive_runs_dir);
     }
 
     let stop_on_exit = raw.executor.systemd.stop_on_exit.unwrap_or(false);
@@ -554,65 +470,8 @@ fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Conf
         .systemd
         .record_missing_grace
         .unwrap_or(DEFAULT_RECORD_MISSING_GRACE);
-    if record_missing_grace.is_zero() {
-        return Err(ConfigError::Validation(
-            "`executor.systemd.record_missing_grace` must be > 0".to_owned(),
-        ));
-    }
 
-    // Validate defaults and all defined presets upfront so broken presets are caught
-    // even if no repo currently references them.
-    validate_sync_layer("defaults.sync", &raw.defaults.sync)?;
-    validate_serve_layer("defaults.serve", &raw.defaults.serve)?;
-
-    let mut declared_storage_paths = Vec::new();
-    collect_sync_storage_paths(
-        "defaults.sync",
-        raw.defaults.sync.path.as_deref(),
-        &raw.defaults.sync.env,
-        &mut declared_storage_paths,
-    )?;
-    collect_serve_storage_paths(
-        "defaults.serve",
-        raw.defaults.serve.path.as_deref(),
-        &mut declared_storage_paths,
-    );
-
-    for (name, preset) in &raw.presets.sync {
-        reject_nul("presets.sync key", name)?;
-        let ctx = format!("presets.sync.{name}");
-        validate_sync_layer(&ctx, preset)?;
-        collect_sync_storage_paths(
-            &ctx,
-            preset.path.as_deref(),
-            &preset.env,
-            &mut declared_storage_paths,
-        )?;
-    }
-    for (name, preset) in &raw.presets.serve {
-        reject_nul("presets.serve key", name)?;
-        let ctx = format!("presets.serve.{name}");
-        validate_serve_layer(&ctx, preset)?;
-        collect_serve_storage_paths(&ctx, preset.path.as_deref(), &mut declared_storage_paths);
-    }
-
-    let mut resolved_repos = Vec::with_capacity(raw.repos.len());
-    for (name, repo) in raw.repos {
-        let resolved = resolve_repo(
-            name,
-            repo,
-            &raw.defaults.sync,
-            &raw.defaults.serve,
-            &raw.presets.sync,
-            &raw.presets.serve,
-            backend,
-            &unit_template,
-            &mut declared_storage_paths,
-        )?;
-        resolved_repos.push(resolved);
-    }
-
-    Ok(Config {
+    Config {
         log_level,
         scheduler: SchedulerConfig {
             poll_interval,
@@ -641,215 +500,787 @@ fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Conf
                 record_missing_grace,
             },
         },
+        repos: Vec::new(),
+        declared_storage_paths: Vec::new(),
+    }
+}
+
+/// The CLI returns the first error; editors can report all invalid runtime fields.
+pub(crate) fn runtime_errors(config: &Config) -> impl Iterator<Item = (&'static str, ConfigError)> {
+    fn check(
+        field: &'static str,
+        validate: impl FnOnce(&str) -> Result<(), ConfigError>,
+    ) -> Option<(&'static str, ConfigError)> {
+        validate(field).err().map(|err| (field, err))
+    }
+
+    fn positive(field: &str, zero: bool) -> Result<(), ConfigError> {
+        if zero {
+            return Err(ConfigError::Validation(format!("`{field}` must be > 0")));
+        }
+        Ok(())
+    }
+
+    let scheduler = &config.scheduler;
+    let systemd = &config.executor.systemd;
+    let admin = &config.api.admin;
+    [
+        check("scheduler.poll-interval", |field| {
+            positive(field, scheduler.poll_interval.is_zero())
+        }),
+        check("scheduler.concurrent-limit", |field| {
+            positive(field, scheduler.concurrent_limit == 0)
+        }),
+        check("scheduler.checkpoint", |field| {
+            match &scheduler.checkpoint {
+                Some(cp) => validate_path(field, cp),
+                None if config.executor.backend == Backend::Systemd => {
+                    Err(ConfigError::Validation(
+                        "`scheduler.checkpoint` must be set when `executor` backend is `systemd`"
+                            .to_owned(),
+                    ))
+                }
+                None => Ok(()),
+            }
+        }),
+        check("metrics.listen", |field| {
+            validate_listen_addrs(field, &config.metrics.listen)
+        }),
+        check("api.admin.listen", |field| {
+            validate_listen_addrs(field, &admin.listen)
+        }),
+        check("api.admin.unix-socket", |field| {
+            admin
+                .unix_socket
+                .as_deref()
+                .map_or(Ok(()), |p| validate_path(field, p))
+        }),
+        check("api.public.listen", |field| {
+            validate_listen_addrs(field, &config.api.public.listen)
+        }),
+        check("executor.unit-template", |field| {
+            reject_nul(field, &systemd.unit_template)?;
+            validate_template(&systemd.unit_template)?;
+            Ok(())
+        }),
+        check("executor.slice", |_| validate_slice(&systemd.slice)),
+        check("executor.runs-dir", |field| {
+            systemd
+                .runs_dir
+                .as_deref()
+                .map_or(Ok(()), |p| validate_path(field, p))
+        }),
+        check("executor.record-missing-grace", |field| {
+            positive(field, systemd.record_missing_grace.is_zero())
+        }),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+fn resolve_and_validate(raw: RawConfig, overrides: &CliOverrides) -> Result<Config, ConfigError> {
+    let runtime = resolve_runtime(raw.runtime, overrides);
+    if let Some((_, err)) = runtime_errors(&runtime).next() {
+        return Err(err);
+    }
+
+    // Validate defaults upfront.
+    validate_raw_sync_layer("defaults.sync", &raw.defaults.sync, false)?;
+    validate_raw_serve_layer("defaults.serve", &raw.defaults.serve)?;
+    validate_raw_mirrorz_layer("defaults.mirrorz", &raw.defaults.mirrorz)?;
+
+    // Validate all declared templates upfront (even unused ones).
+    let template_chains = resolve_template_chains(&raw.templates)?;
+    for (tpl_name, tpl) in &raw.templates {
+        reject_nul("template name", tpl_name)?;
+        validate_raw_sync_layer(&format!("template {tpl_name:?}.sync"), &tpl.sync, true)?;
+        validate_raw_serve_layer(&format!("template {tpl_name:?}.serve"), &tpl.serve)?;
+        validate_raw_mirrorz_layer(&format!("template {tpl_name:?}.mirrorz"), &tpl.mirrorz)?;
+    }
+
+    let mut declared_storage_paths = Vec::new();
+    collect_raw_storage_paths(
+        "defaults",
+        &raw.defaults.sync,
+        &raw.defaults.serve,
+        &mut declared_storage_paths,
+    );
+    for (tpl_name, tpl) in &raw.templates {
+        collect_raw_storage_paths(
+            &format!("templates.{tpl_name}"),
+            &tpl.sync,
+            &tpl.serve,
+            &mut declared_storage_paths,
+        );
+    }
+
+    let mut resolved_repos = Vec::with_capacity(raw.repos.len());
+    for (name, repo) in raw.repos {
+        let resolved = resolve_repo(
+            name,
+            repo,
+            &raw.defaults.sync,
+            &raw.defaults.serve,
+            &raw.defaults.mirrorz,
+            &raw.templates,
+            &template_chains,
+            runtime.executor.backend,
+            &runtime.executor.systemd.unit_template,
+            &mut declared_storage_paths,
+        )?;
+        resolved_repos.push(resolved);
+    }
+
+    validate_mirrorz_links(&resolved_repos)?;
+
+    Ok(Config {
         repos: resolved_repos,
         declared_storage_paths,
+        ..runtime
     })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_repo(
+pub(crate) fn resolve_repo(
     name: String,
     repo: RawRepoConfig,
-    default_sync: &SyncPreset,
-    default_serve: &ServePreset,
-    sync_presets: &BTreeMap<String, SyncPreset>,
-    serve_presets: &BTreeMap<String, ServePreset>,
+    default_sync: &SyncLayer,
+    default_serve: &ServeLayer,
+    default_mirrorz: &MirrorzLayer,
+    templates: &IndexMap<String, RawTemplateConfig>,
+    template_chains: &IndexMap<String, ResolvedTemplateChain>,
     backend: Backend,
     unit_template: &str,
     declared_storage_paths: &mut Vec<DeclaredStoragePath>,
 ) -> Result<ResolvedRepo, ConfigError> {
-    reject_nul("repos key", &name)?;
-    if name.trim().is_empty() {
-        return Err(ConfigError::Validation(
-            "repository name in `[repos.<name>]` must not be empty".to_owned(),
-        ));
-    }
-
+    validate_repo_name(&name)?;
     if backend == Backend::Systemd {
         unit_name(unit_template, &name)?;
     }
 
-    let sync_ctx = format!("repos.{name}.sync");
-    let serve_ctx = format!("repos.{name}.serve");
-    collect_sync_storage_paths(
-        &sync_ctx,
-        repo.sync.path.as_deref(),
-        &repo.sync.env,
-        declared_storage_paths,
-    )?;
-    collect_serve_storage_paths(
-        &serve_ctx,
-        repo.serve.path.as_deref(),
-        declared_storage_paths,
-    );
+    let repo_ctx = format!("repo {name:?}");
+    let sync_ctx = format!("{repo_ctx}.sync");
+    let serve_ctx = format!("{repo_ctx}.serve");
+    let mirrorz_ctx = format!("{repo_ctx}.mirrorz");
 
-    // 3-layer resolution for sync: defaults.sync -> presets.sync[p] -> repo.sync
-    let mut merged_sync = default_sync.clone();
-    for preset_name in &repo.sync.presets {
-        reject_nul(&format!("repos.{name}.sync.presets"), preset_name)?;
-        let preset = sync_presets.get(preset_name).ok_or_else(|| {
+    // Instantiate template chain if this repo carries a `(<template>)` type annotation.
+    let mut instantiated_sync = SyncLayer::default();
+    let mut instantiated_serve = ServeLayer::default();
+    let mut instantiated_mirrorz = MirrorzLayer::default();
+
+    if let Some(tpl_name) = &repo.template {
+        let chain_info = template_chains.get(tpl_name).ok_or_else(|| {
             ConfigError::Validation(format!(
-                "repo {name:?} references unknown sync preset {preset_name:?}"
+                "{repo_ctx} references unknown template {tpl_name:?}"
             ))
         })?;
-        merged_sync.apply_preset(preset);
-    }
-    merged_sync.apply_repo(&repo.sync);
 
-    validate_sync_layer(&sync_ctx, &merged_sync)?;
-
-    let sync_type = merged_sync.sync_type.ok_or_else(|| {
-        ConfigError::Validation(format!(
-            "repo {name:?} is missing required field `sync.type`"
-        ))
-    })?;
-
-    if let Some(SyncInterval::TimeSpan(span)) = &merged_sync.interval
-        && span.is_zero()
-    {
-        return Err(ConfigError::Validation(format!(
-            "repo {name:?} `sync.interval` must be > 0"
-        )));
-    }
-
-    match sync_type {
-        SyncType::ShellScript => {
-            match merged_sync.script.as_deref() {
-                Some(s) if !s.trim().is_empty() => {}
-                _ => {
-                    return Err(ConfigError::Validation(format!(
-                        "repo {name:?} with sync.type = \"shell_script\" requires non-empty `sync.script`"
-                    )));
-                }
-            }
-            if merged_sync.interval.is_none() {
+        // Reject unknown parameters passed on the repo node.
+        for key in repo.template_params.keys() {
+            if !chain_info.params.contains_key(key) {
                 return Err(ConfigError::Validation(format!(
-                    "repo {name:?} with sync.type = \"shell_script\" requires `sync.interval`"
+                    "{repo_ctx} passes undeclared parameter {key:?} for template {tpl_name:?}"
                 )));
             }
         }
-        SyncType::External => {}
+
+        // Bind `name` + all declared parameters (evaluating `{name}` in defaults).
+        let mut vars = BTreeMap::new();
+        vars.insert("name".to_owned(), name.clone());
+        let name_only = BTreeMap::from([("name".to_owned(), name.clone())]);
+
+        for (pname, default_val) in &chain_info.params {
+            let bound = if let Some(provided) = repo.template_params.get(pname) {
+                reject_nul(&format!("{repo_ctx} param {pname:?}"), provided)?;
+                provided.clone()
+            } else if let Some(def) = default_val {
+                substitute_template_str(
+                    &format!("{repo_ctx} template {tpl_name:?} param {pname:?} default"),
+                    def,
+                    &name_only,
+                    false,
+                    false,
+                )?
+            } else {
+                return Err(ConfigError::Validation(format!(
+                    "{repo_ctx} using template {tpl_name:?} is missing required parameter {pname:?}"
+                )));
+            };
+            vars.insert(pname.clone(), bound);
+        }
+
+        for ancestor in &chain_info.chain {
+            let tpl = &templates[ancestor];
+            let tctx = format!("{repo_ctx} (template {ancestor:?})");
+            instantiated_sync.merge_from(instantiate_sync_layer(
+                &format!("{tctx}.sync"),
+                &tpl.sync,
+                &vars,
+            )?);
+            instantiated_serve.merge_from(instantiate_serve_layer(
+                &format!("{tctx}.serve"),
+                &tpl.serve,
+                &vars,
+            )?);
+            instantiated_mirrorz.merge_from(instantiate_mirrorz_layer(
+                &format!("{tctx}.mirrorz"),
+                &tpl.mirrorz,
+                &vars,
+            )?);
+        }
     }
 
-    let rlimit_mem_bytes = match merged_sync.rlimit_mem.as_deref() {
-        Some(raw_size) => {
-            Some(
-                parse_human_size(raw_size).map_err(|source| ConfigError::InvalidSize {
-                    context: format!("repo {name:?}"),
-                    source,
-                })?,
-            )
+    // Determine whether this repo is `sync external` BEFORE attaching command-only defaults.
+    let is_external = instantiated_sync.external || repo.sync.external;
+    let resolved_sync = if is_external {
+        let mut ext_check = instantiated_sync;
+        ext_check.merge_from(repo.sync);
+        if ext_check.has_command_fields() {
+            return Err(ConfigError::Validation(format!(
+                "{sync_ctx}: `sync external` cannot be combined with command sync fields"
+            )));
         }
-        None => None,
-    };
+        ResolvedSyncConfig {
+            sync_type: SyncType::External,
+            enabled: true,
+            script: None,
+            args: Vec::new(),
+            interval: None,
+            timeout: None,
+            max_attempts: None,
+            retry_interval: None,
+            rlimit_mem: None,
+            rlimit_mem_bytes: None,
+            source: None,
+            path: None,
+            env: BTreeMap::new(),
+        }
+    } else {
+        let mut merged_sync = default_sync.clone();
+        merged_sync.merge_from(instantiated_sync);
+        merged_sync.merge_from(repo.sync);
 
-    let resolved_sync = ResolvedSyncConfig {
-        sync_type,
-        script: merged_sync.script,
-        interval: merged_sync.interval,
-        retry: merged_sync.retry,
-        retry_interval: merged_sync.retry_interval,
-        rlimit_mem: merged_sync.rlimit_mem,
-        rlimit_mem_bytes,
-        source: merged_sync.source,
-        path: merged_sync.path,
-        env: merged_sync.env,
-    };
+        validate_raw_sync_layer(&sync_ctx, &merged_sync, false)?;
 
-    // 3-layer resolution for serve: defaults.serve -> presets.serve[p] -> repo.serve
-    let mut merged_serve = default_serve.clone();
-    for preset_name in &repo.serve.presets {
-        reject_nul(&format!("repos.{name}.serve.presets"), preset_name)?;
-        let preset = serve_presets.get(preset_name).ok_or_else(|| {
+        let script = match merged_sync.script {
+            Some(s) if !s.trim().is_empty() => s,
+            _ => {
+                return Err(ConfigError::Validation(format!(
+                    "{sync_ctx}: requires a non-empty `script` (or `sync external`)"
+                )));
+            }
+        };
+
+        let interval_raw = merged_sync.interval.ok_or_else(|| {
             ConfigError::Validation(format!(
-                "repo {name:?} references unknown serve preset {preset_name:?}"
+                "{sync_ctx}: command repository requires `interval`"
             ))
         })?;
-        merged_serve.apply_preset(preset);
+        let interval = parse_sync_interval(&interval_raw)
+            .map_err(|err| ConfigError::Validation(format!("{sync_ctx}.interval: {err}")))?;
+        if let SyncInterval::TimeSpan(span) = &interval
+            && span.is_zero()
+        {
+            return Err(ConfigError::Validation(format!(
+                "{sync_ctx}.interval must be > 0"
+            )));
+        }
+
+        let mut timeout_raw = None;
+        if let Some(patch) = merged_sync.timeout {
+            patch.apply_to(&mut timeout_raw);
+        }
+        let timeout = match timeout_raw {
+            Some(raw_span) => {
+                let span = parse_time_span(&raw_span)
+                    .map_err(|err| ConfigError::Validation(format!("{sync_ctx}.timeout: {err}")))?;
+                if span.is_zero() {
+                    return Err(ConfigError::Validation(format!(
+                        "{sync_ctx}.timeout must be > 0"
+                    )));
+                }
+                Some(span)
+            }
+            None => None,
+        };
+
+        if let Some(0) = merged_sync.max_attempts {
+            return Err(ConfigError::Validation(format!(
+                "{sync_ctx}.max-attempts must be >= 1"
+            )));
+        }
+
+        // A zero retry delay requests an immediate retry.
+        let retry_interval = merged_sync
+            .retry_interval
+            .as_deref()
+            .map(parse_time_span)
+            .transpose()
+            .map_err(|err| ConfigError::Validation(format!("{sync_ctx}.retry-interval: {err}")))?;
+
+        let mut rlimit_mem = None;
+        if let Some(patch) = merged_sync.rlimit_mem {
+            patch.apply_to(&mut rlimit_mem);
+        }
+        let rlimit_mem_bytes = match rlimit_mem.as_deref() {
+            Some(raw_size) => {
+                Some(
+                    parse_human_size(raw_size).map_err(|source| ConfigError::InvalidSize {
+                        context: repo_ctx.clone(),
+                        source,
+                    })?,
+                )
+            }
+            None => None,
+        };
+
+        let mut source = None;
+        if let Some(patch) = merged_sync.source {
+            patch.apply_to(&mut source);
+        }
+
+        let mut raw_sync_path = None;
+        if let Some(patch) = merged_sync.path {
+            patch.apply_to(&mut raw_sync_path);
+        }
+        let path = raw_sync_path
+            .map(|p| {
+                interpolate_scoped_str(&format!("{sync_ctx}.path"), &p, false, &name, None, None)
+            })
+            .transpose()?;
+
+        // Resolve combined args + append_args, then apply Phase C interpolation.
+        let mut combined_args = merged_sync.args.unwrap_or_default();
+        combined_args.extend(merged_sync.append_args);
+        let mut resolved_args = Vec::with_capacity(combined_args.len());
+        for (idx, arg) in combined_args.into_iter().enumerate() {
+            let expanded = interpolate_scoped_str(
+                &format!("{sync_ctx}.args[{idx}]"),
+                &arg,
+                true,
+                &name,
+                source.as_deref(),
+                path.as_deref(),
+            )?;
+            reject_nul(&format!("{sync_ctx}.args[{idx}]"), &expanded)?;
+            resolved_args.push(expanded);
+        }
+
+        let mut env = BTreeMap::new();
+        for (k, patch) in merged_sync.env {
+            match patch {
+                Patch::Set(v) => {
+                    env.insert(k, v);
+                }
+                Patch::Clear => {
+                    env.remove(&k);
+                }
+            }
+        }
+
+        collect_sync_storage_paths(
+            &format!("repos.{name}.sync"),
+            path.as_deref(),
+            &env,
+            declared_storage_paths,
+        )?;
+
+        ResolvedSyncConfig {
+            sync_type: SyncType::Command,
+            enabled: merged_sync.enabled.unwrap_or(true),
+            script: Some(script),
+            args: resolved_args,
+            interval: Some(interval),
+            timeout,
+            max_attempts: merged_sync.max_attempts,
+            retry_interval,
+            rlimit_mem,
+            rlimit_mem_bytes,
+            source,
+            path,
+            env,
+        }
+    };
+
+    // Merge serve: defaults.serve -> template.serve -> repo.serve
+    let mut merged_serve = default_serve.clone();
+    merged_serve.merge_from(instantiated_serve);
+    merged_serve.merge_from(repo.serve);
+    validate_raw_serve_layer(&serve_ctx, &merged_serve)?;
+
+    let mut raw_serve_path = None;
+    if let Some(patch) = merged_serve.path {
+        patch.apply_to(&mut raw_serve_path);
     }
-    merged_serve.apply_repo(&repo.serve);
+    let explicit_serve_path = raw_serve_path
+        .map(|p| interpolate_scoped_str(&format!("{serve_ctx}.path"), &p, false, &name, None, None))
+        .transpose()?;
+    if let Some(p) = &explicit_serve_path {
+        reject_nul(&format!("{serve_ctx}.path"), p)?;
+    }
 
-    validate_serve_layer(&serve_ctx, &merged_serve)?;
+    let mut target = None;
+    if let Some(patch) = merged_serve.target {
+        patch.apply_to(&mut target);
+    }
+    let mut proxy_to = None;
+    if let Some(patch) = merged_serve.proxy_to {
+        patch.apply_to(&mut proxy_to);
+    }
+    let mut s3_bucket = None;
+    if let Some(patch) = merged_serve.s3_bucket {
+        patch.apply_to(&mut s3_bucket);
+    }
+    let mut subdomain = None;
+    if let Some(patch) = merged_serve.subdomain {
+        patch.apply_to(&mut subdomain);
+    }
 
-    let effective_serve_path = merged_serve.path.or_else(|| resolved_sync.path.clone());
+    let mode = merged_serve.mode.unwrap_or_default();
+    validate_serve_mode_invariants(&serve_ctx, mode, target.as_deref(), proxy_to.as_deref())?;
+
+    let effective_serve_path = explicit_serve_path
+        .clone()
+        .or_else(|| resolved_sync.path.clone());
+    if let Some(p) = &explicit_serve_path {
+        declared_storage_paths.push(DeclaredStoragePath {
+            field: format!("repos.{name}.serve.path"),
+            path: p.clone(),
+        });
+    }
 
     let resolved_serve = ResolvedServeConfig {
-        mode: merged_serve.mode.unwrap_or_default(),
+        mode,
         path: effective_serve_path,
-        s3_bucket: merged_serve.s3_bucket,
-        target: merged_serve.target,
-        proxy_to: merged_serve.proxy_to,
+        s3_bucket,
+        target,
+        proxy_to,
         strip_prefix: merged_serve.strip_prefix.unwrap_or(false),
         show_hidden: merged_serve.show_hidden.unwrap_or_default(),
         no_redir_http: merged_serve.no_redir_http.unwrap_or(false),
         no_direct_serve: merged_serve.no_direct_serve.unwrap_or(false),
-        subdomain: merged_serve.subdomain,
+        subdomain,
         unified: merged_serve.unified.unwrap_or_default(),
         extra_directives: merged_serve.extra_directives.unwrap_or_default(),
     };
 
-    if let Some(url) = &repo.mirrorz.url {
-        reject_nul(&format!("repos.{name}.mirrorz.url"), url)?;
+    // Merge mirrorz: defaults.mirrorz -> template.mirrorz -> repo.mirrorz
+    let mut merged_mirrorz = default_mirrorz.clone();
+    merged_mirrorz.merge_from(instantiated_mirrorz);
+    merged_mirrorz.merge_from(repo.mirrorz);
+    validate_raw_mirrorz_layer(&mirrorz_ctx, &merged_mirrorz)?;
+
+    let mut upstream = None;
+    if let Some(patch) = merged_mirrorz.upstream {
+        patch.apply_to(&mut upstream);
     }
-    if let Some(link_to) = &repo.mirrorz.link_to {
-        reject_nul(&format!("repos.{name}.mirrorz.link_to"), link_to)?;
+    let mut link_to = None;
+    if let Some(patch) = merged_mirrorz.link_to {
+        patch.apply_to(&mut link_to);
+    }
+    let mut url = None;
+    if let Some(patch) = merged_mirrorz.url {
+        patch.apply_to(&mut url);
     }
 
     Ok(ResolvedRepo {
         name,
-        disabled: repo.disabled,
         hidden: repo.hidden,
         sync: resolved_sync,
         serve: resolved_serve,
-        mirrorz: repo.mirrorz,
+        mirrorz: MirrorzConfig {
+            publish: merged_mirrorz.publish.unwrap_or(true),
+            upstream,
+            url,
+            link_to,
+        },
     })
 }
 
-fn validate_sync_layer(ctx: &str, layer: &SyncPreset) -> Result<(), ConfigError> {
-    if let Some(SyncInterval::TimeSpan(span)) = &layer.interval
-        && span.is_zero()
-    {
+fn validate_repo_name(name: &str) -> Result<(), ConfigError> {
+    reject_nul("repo name", name)?;
+    if name.trim().is_empty() {
+        return Err(ConfigError::Validation(
+            "repository name must not be empty".to_owned(),
+        ));
+    }
+    if name.starts_with('/') || name.ends_with('/') {
         return Err(ConfigError::Validation(format!(
-            "{ctx}.interval must be > 0"
+            "invalid repository name {name:?}: must not start or end with `/`"
+        )));
+    }
+    for segment in name.split('/') {
+        if segment.is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "invalid repository name {name:?}: contains empty path segment (`//`)"
+            )));
+        }
+        if segment == "." || segment == ".." {
+            return Err(ConfigError::Validation(format!(
+                "invalid repository name {name:?}: contains path traversal segment {segment:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_raw_sync_layer(
+    ctx: &str,
+    layer: &SyncLayer,
+    allow_placeholders: bool,
+) -> Result<(), ConfigError> {
+    if let Some(0) = layer.max_attempts {
+        return Err(ConfigError::Validation(format!(
+            "{ctx}.max-attempts must be >= 1"
         )));
     }
     if let Some(s) = &layer.script {
         reject_nul(&format!("{ctx}.script"), s)?;
+        if !allow_placeholders && s.trim().is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "{ctx}.script must not be empty"
+            )));
+        }
     }
-    if let Some(s) = &layer.rlimit_mem {
-        reject_nul(&format!("{ctx}.rlimit_mem"), s)?;
-        parse_human_size(s).map_err(|source| ConfigError::InvalidSize {
-            context: ctx.to_owned(),
-            source,
-        })?;
+    if let Some(raw_interval) = &layer.interval {
+        reject_nul(&format!("{ctx}.interval"), raw_interval)?;
+        if !allow_placeholders || !raw_interval.contains('{') {
+            let parsed = parse_sync_interval(raw_interval)
+                .map_err(|err| ConfigError::Validation(format!("{ctx}.interval: {err}")))?;
+            if let SyncInterval::TimeSpan(span) = parsed
+                && span.is_zero()
+            {
+                return Err(ConfigError::Validation(format!(
+                    "{ctx}.interval must be > 0"
+                )));
+            }
+        }
     }
-    if let Some(s) = &layer.source {
+    if let Some(Patch::Set(raw_timeout)) = &layer.timeout {
+        reject_nul(&format!("{ctx}.timeout"), raw_timeout)?;
+        if !allow_placeholders || !raw_timeout.contains('{') {
+            let parsed = parse_time_span(raw_timeout)
+                .map_err(|err| ConfigError::Validation(format!("{ctx}.timeout: {err}")))?;
+            if parsed.is_zero() {
+                return Err(ConfigError::Validation(format!(
+                    "{ctx}.timeout must be > 0"
+                )));
+            }
+        }
+    }
+    if let Some(raw_retry) = &layer.retry_interval {
+        reject_nul(&format!("{ctx}.retry-interval"), raw_retry)?;
+        if !allow_placeholders || !raw_retry.contains('{') {
+            parse_time_span(raw_retry)
+                .map_err(|err| ConfigError::Validation(format!("{ctx}.retry-interval: {err}")))?;
+        }
+    }
+    if let Some(Patch::Set(raw_mem)) = &layer.rlimit_mem {
+        reject_nul(&format!("{ctx}.rlimit-mem"), raw_mem)?;
+        if !allow_placeholders || !raw_mem.contains('{') {
+            parse_human_size(raw_mem).map_err(|source| ConfigError::InvalidSize {
+                context: ctx.to_owned(),
+                source,
+            })?;
+        }
+    }
+    if let Some(Patch::Set(s)) = &layer.source {
         reject_nul(&format!("{ctx}.source"), s)?;
     }
-    if let Some(s) = &layer.path {
+    if let Some(Patch::Set(s)) = &layer.path {
         reject_nul(&format!("{ctx}.path"), s)?;
     }
-    for (key, value) in &layer.env {
+    if let Some(args) = &layer.args {
+        for (i, a) in args.iter().enumerate() {
+            reject_nul(&format!("{ctx}.args[{i}]"), a)?;
+        }
+    }
+    for (i, a) in layer.append_args.iter().enumerate() {
+        reject_nul(&format!("{ctx}.append-args[{i}]"), a)?;
+    }
+    for (key, patch) in &layer.env {
         validate_env_key(ctx, key)?;
-        if STORAGE_ENV_KEYS.contains(&key.as_str()) {
-            match value {
-                ScalarValue::Str(s) => reject_nul(&format!("{ctx}.env.{key}"), s)?,
-                _ => {
+        if let Patch::Set(value) = patch {
+            if STORAGE_ENV_KEYS.contains(&key.as_str()) {
+                match value {
+                    ScalarValue::Str(s) => reject_nul(&format!("{ctx}.env.{key}"), s)?,
+                    _ => {
+                        return Err(ConfigError::Validation(format!(
+                            "{ctx}.env.{key} must be a string path"
+                        )));
+                    }
+                }
+            } else {
+                if let ScalarValue::Str(s) = value {
+                    reject_nul(&format!("{ctx}.env.{key}"), s)?;
+                }
+                if let ScalarValue::Float(f) = value
+                    && !f.is_finite()
+                {
                     return Err(ConfigError::Validation(format!(
-                        "{ctx}.env.{key} must be a string path"
+                        "{ctx}.env.{key} must be a finite float"
                     )));
                 }
             }
-        } else {
-            if let ScalarValue::Str(s) = value {
-                reject_nul(&format!("{ctx}.env.{key}"), s)?;
-            }
-            if let ScalarValue::Float(f) = value
-                && !f.is_finite()
-            {
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_raw_serve_layer(ctx: &str, layer: &ServeLayer) -> Result<(), ConfigError> {
+    if let Some(Patch::Set(s)) = &layer.path {
+        reject_nul(&format!("{ctx}.path"), s)?;
+    }
+    if let Some(Patch::Set(s)) = &layer.s3_bucket {
+        reject_nul(&format!("{ctx}.s3-bucket"), s)?;
+    }
+    if let Some(Patch::Set(s)) = &layer.target {
+        reject_nul(&format!("{ctx}.target"), s)?;
+    }
+    if let Some(Patch::Set(s)) = &layer.proxy_to {
+        reject_nul(&format!("{ctx}.proxy-to"), s)?;
+    }
+    if let Some(ShowHidden::Path(s)) = &layer.show_hidden {
+        reject_nul(&format!("{ctx}.show-hidden"), s)?;
+    }
+    if let Some(Patch::Set(s)) = &layer.subdomain {
+        reject_nul(&format!("{ctx}.subdomain"), s)?;
+    }
+    if let Some(directives) = &layer.extra_directives {
+        for (idx, d) in directives.iter().enumerate() {
+            reject_nul(&format!("{ctx}.extra-directives[{idx}]"), d)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_serve_mode_invariants(
+    ctx: &str,
+    mode: ServeMode,
+    target: Option<&str>,
+    proxy_to: Option<&str>,
+) -> Result<(), ConfigError> {
+    match mode {
+        ServeMode::Redir | ServeMode::RedirForce => {
+            if !target.is_some_and(|t| !t.trim().is_empty()) {
                 return Err(ConfigError::Validation(format!(
-                    "{ctx}.env.{key} must be a finite float"
+                    "{ctx}: serve mode `{mode:?}` requires a non-empty `target`"
                 )));
+            }
+            if proxy_to.is_some() {
+                return Err(ConfigError::Validation(format!(
+                    "{ctx}: serve mode `{mode:?}` does not accept `proxy-to`"
+                )));
+            }
+        }
+        ServeMode::Proxy => {
+            if !proxy_to.is_some_and(|p| !p.trim().is_empty()) {
+                return Err(ConfigError::Validation(format!(
+                    "{ctx}: serve mode `proxy` requires a non-empty `proxy-to`"
+                )));
+            }
+            if target.is_some() {
+                return Err(ConfigError::Validation(format!(
+                    "{ctx}: serve mode `proxy` does not accept `target`"
+                )));
+            }
+        }
+        _ => {
+            if target.is_some() {
+                return Err(ConfigError::Validation(format!(
+                    "{ctx}: `target` is only valid for `redir` or `redir-force` serve modes"
+                )));
+            }
+            if proxy_to.is_some() {
+                return Err(ConfigError::Validation(format!(
+                    "{ctx}: `proxy-to` is only valid for `proxy` serve mode"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_raw_mirrorz_layer(
+    ctx: &str,
+    layer: &MirrorzLayer,
+) -> Result<(), ConfigError> {
+    if let Some(Patch::Set(s)) = &layer.upstream {
+        reject_nul(&format!("{ctx}.upstream"), s)?;
+    }
+    if let Some(Patch::Set(s)) = &layer.link_to {
+        reject_nul(&format!("{ctx}.link-to"), s)?;
+    }
+    if let Some(Patch::Set(s)) = &layer.url {
+        reject_nul(&format!("{ctx}.url"), s)?;
+    }
+    Ok(())
+}
+
+fn collect_raw_storage_paths(
+    prefix: &str,
+    sync: &SyncLayer,
+    serve: &ServeLayer,
+    out: &mut Vec<DeclaredStoragePath>,
+) {
+    if let Some(Patch::Set(path)) = &sync.path
+        && !path.contains('{')
+    {
+        out.push(DeclaredStoragePath {
+            field: format!("{prefix}.sync.path"),
+            path: path.clone(),
+        });
+    }
+    for (key, patch) in &sync.env {
+        if STORAGE_ENV_KEYS.contains(&key.as_str())
+            && let Patch::Set(ScalarValue::Str(path)) = patch
+            && !path.contains('{')
+        {
+            out.push(DeclaredStoragePath {
+                field: format!("{prefix}.sync.env.{key}"),
+                path: path.clone(),
+            });
+        }
+    }
+    if let Some(Patch::Set(path)) = &serve.path
+        && !path.contains('{')
+    {
+        out.push(DeclaredStoragePath {
+            field: format!("{prefix}.serve.path"),
+            path: path.clone(),
+        });
+    }
+}
+
+fn validate_mirrorz_links(repos: &[ResolvedRepo]) -> Result<(), ConfigError> {
+    let links: BTreeMap<&str, Option<&str>> = repos
+        .iter()
+        .map(|r| (r.name.as_str(), r.mirrorz.link_to.as_deref()))
+        .collect();
+
+    for repo in repos {
+        let Some(target) = repo.mirrorz.link_to.as_deref() else {
+            continue;
+        };
+        if !links.contains_key(target) {
+            return Err(ConfigError::Validation(format!(
+                "repo {:?} mirrorz.link-to references unknown repository {:?}",
+                repo.name, target
+            )));
+        }
+        let mut seen = HashSet::new();
+        seen.insert(repo.name.as_str());
+        let mut cur = target;
+        while let Some(next_opt) = links.get(cur) {
+            if !seen.insert(cur) {
+                return Err(ConfigError::Validation(format!(
+                    "mirrorz.link-to cycle detected starting at repo {:?}",
+                    repo.name
+                )));
+            }
+            match next_opt {
+                Some(next) => cur = next,
+                None => break,
             }
         }
     }
@@ -886,42 +1317,6 @@ fn collect_sync_storage_paths(
     Ok(())
 }
 
-fn collect_serve_storage_paths(ctx: &str, path: Option<&str>, out: &mut Vec<DeclaredStoragePath>) {
-    if let Some(p) = path {
-        out.push(DeclaredStoragePath {
-            field: format!("{ctx}.path"),
-            path: p.to_owned(),
-        });
-    }
-}
-
-fn validate_serve_layer(ctx: &str, layer: &ServePreset) -> Result<(), ConfigError> {
-    if let Some(s) = &layer.path {
-        reject_nul(&format!("{ctx}.path"), s)?;
-    }
-    if let Some(s) = &layer.s3_bucket {
-        reject_nul(&format!("{ctx}.s3_bucket"), s)?;
-    }
-    if let Some(s) = &layer.target {
-        reject_nul(&format!("{ctx}.target"), s)?;
-    }
-    if let Some(s) = &layer.proxy_to {
-        reject_nul(&format!("{ctx}.proxy_to"), s)?;
-    }
-    if let Some(ShowHidden::Path(s)) = &layer.show_hidden {
-        reject_nul(&format!("{ctx}.show_hidden"), s)?;
-    }
-    if let Some(s) = &layer.subdomain {
-        reject_nul(&format!("{ctx}.subdomain"), s)?;
-    }
-    if let Some(directives) = &layer.extra_directives {
-        for (idx, d) in directives.iter().enumerate() {
-            reject_nul(&format!("{ctx}.extra_directives[{idx}]"), d)?;
-        }
-    }
-    Ok(())
-}
-
 fn validate_listen_addrs(field: &str, addrs: &[String]) -> Result<(), ConfigError> {
     for (idx, addr) in addrs.iter().enumerate() {
         let entry_field = format!("{field}[{idx}]");
@@ -945,7 +1340,7 @@ fn validate_env_key(ctx: &str, key: &str) -> Result<(), ConfigError> {
     }
     if !is_valid_env_key(key) {
         return Err(ConfigError::Validation(format!(
-            "{ctx}.env contains invalid environment key {key:?} (must match ^[A-Za-z_][A-Za-z0-9_]*$)"
+            "{ctx}.env contains invalid environment key {key:?} (must match ^[A-Za-z_][A-Za-z0-9_]*$; use snake_case because keys export verbatim as SISYPHUS_<key>)"
         )));
     }
     Ok(())
@@ -963,15 +1358,15 @@ fn is_valid_env_key(key: &str) -> bool {
 }
 
 fn validate_slice(slice: &str) -> Result<(), ConfigError> {
-    reject_nul("executor.systemd.slice", slice)?;
+    reject_nul("executor.slice", slice)?;
     if slice.is_empty() || !slice.ends_with(".slice") || slice == ".slice" {
         return Err(ConfigError::Validation(format!(
-            "invalid `executor.systemd.slice` {slice:?}: must be a non-empty name ending with `.slice`"
+            "invalid `executor.slice` {slice:?}: must be a non-empty name ending with `.slice`"
         )));
     }
     if slice.contains('%') {
         return Err(ConfigError::Validation(format!(
-            "invalid `executor.systemd.slice` {slice:?}: must not contain `%`"
+            "invalid `executor.slice` {slice:?}: must not contain `%`"
         )));
     }
     Ok(())
@@ -987,7 +1382,7 @@ fn validate_path(field: &str, path: &Path) -> Result<(), ConfigError> {
     reject_nul(field, &s)
 }
 
-fn reject_nul(field: &str, value: &str) -> Result<(), ConfigError> {
+pub(crate) fn reject_nul(field: &str, value: &str) -> Result<(), ConfigError> {
     if value.contains('\0') {
         return Err(ConfigError::Validation(format!(
             "`{field}` must not contain NUL bytes"
@@ -1010,734 +1405,372 @@ mod tests {
     use tempfile::NamedTempFile;
 
     #[test]
-    fn parses_defaults_and_minimal_config() {
-        let cfg = Config::from_toml_str("").unwrap();
-        assert_eq!(cfg.log_level, LogLevel::Info);
-        assert_eq!(cfg.scheduler.poll_interval, DEFAULT_POLL_INTERVAL);
-        assert_eq!(cfg.scheduler.concurrent_limit, DEFAULT_CONCURRENT_LIMIT);
-        assert_eq!(cfg.scheduler.checkpoint, None);
-        assert_eq!(cfg.metrics.listen, vec![DEFAULT_METRICS_LISTEN]);
-        assert_eq!(cfg.api.public.listen, vec![DEFAULT_PUBLIC_API_LISTEN]);
-        assert!(cfg.api.admin.listen.is_empty());
-        assert_eq!(cfg.api.admin.unix_socket, None);
-        assert_eq!(cfg.executor.backend, Backend::Local);
-        assert_eq!(
-            cfg.executor.systemd.unit_template,
-            DEFAULT_SYSTEMD_UNIT_TEMPLATE
-        );
-        assert_eq!(cfg.executor.systemd.slice, DEFAULT_SYSTEMD_SLICE);
-        assert_eq!(cfg.executor.systemd.runs_dir, None);
-        assert!(!cfg.executor.systemd.stop_on_exit);
-        assert_eq!(
-            cfg.executor.systemd.record_missing_grace,
-            DEFAULT_RECORD_MISSING_GRACE
-        );
-        assert!(cfg.repos.is_empty());
+    fn parses_inline_properties_and_node_type_templates() {
+        let kdl = r##"
+log-level debug
+scheduler poll-interval="15s" concurrent-limit=8 checkpoint="/var/lib/sisyphus/cp.json"
+metrics listen="127.0.0.1:8081"
+api {
+    public listen="127.0.0.1:7001"
+    admin unix-socket="/run/sisyphus/sisyphus.sock"
+}
+executor systemd unit-template="sisyphus-sync@.service" slice="sisyphus-sync.slice" stop-on-exit=#true record-missing-grace="45s"
+
+defaults {
+    sync max-attempts=5 retry-interval="1min"
+}
+
+template "rsync" {
+    param "interval"
+    param "source"
+    sync script="/opt/mirror-workers/bin/rsync" interval="{interval}" source="{source}" path="/srv/mirror/{name}" timeout="6h"
+}
+
+template "ftp-rsync" extends="rsync" {
+    param "path"
+    sync path="{path}"
+    serve path="/srv/mirror/{name}" no-redir-http=#true
+}
+
+template "clone-s3" {
+    param "interval"
+    param "prefix" default="{name}"
+    sync script="/opt/mirror-workers/bin/mirror-clone" interval="{interval}" timeout="4h" {
+        args "--workers" "4" "--s3-prefix" "{prefix}"
     }
+    serve mirror-intel
+}
 
-    #[test]
-    fn parses_string_log_levels_and_rejects_legacy_integers() {
-        for (raw, expected) in [
-            ("error", LogLevel::Error),
-            ("warn", LogLevel::Warn),
-            ("info", LogLevel::Info),
-            ("debug", LogLevel::Debug),
-            ("trace", LogLevel::Trace),
-        ] {
-            let cfg = Config::from_toml_str(&format!(r#"log_level = "{raw}""#)).unwrap();
-            assert_eq!(cfg.log_level, expected);
-        }
-        assert!(Config::from_toml_str("log_level = 4").is_err());
-        assert!(Config::from_toml_str("log_level = 0").is_err());
-        assert!(Config::from_toml_str(r#"log_level = "verbose""#).is_err());
+template "redir" {
+    param "target"
+    sync external
+    serve redir target="{target}"
+}
+
+template "ftp-redir" extends="redir" {
+    param "target" default="{{scheme}}://ftp.sjtu.edu.cn/{name}"
+}
+
+(rsync)repo "almalinux" interval="3h" source="rsync://example.org/almalinux/"
+(ftp-rsync)repo "archlinux" interval="4h" source="rsync://example.org/arch/" path="/srv/mirror/pub/arch" {
+    sync {
+        args "-6" "--exclude" "deltachat*"
+        env ignore_vanish=#true use_proxy=#false
     }
-
-    #[test]
-    fn parses_listen_string_or_list_and_api_defaults() {
-        // Admin-only config suppresses implicit default `:7001` on `api.public.listen`.
-        let admin_only = Config::from_toml_str(
-            r#"
-[metrics]
-listen = []
-
-[api.admin]
-listen = ":7001"
-"#,
-        )
-        .unwrap();
-        assert!(admin_only.metrics.listen.is_empty());
-        assert!(admin_only.api.public.listen.is_empty());
-        assert_eq!(admin_only.api.admin.listen, vec![":7001"]);
-
-        // List form works for all listen fields.
-        let lists = Config::from_toml_str(
-            r#"
-[metrics]
-listen = ["127.0.0.1:8081", "172.31.0.1:8081"]
-
-[api.public]
-listen = ["172.31.0.1:7001"]
-
-[api.admin]
-unix_socket = "/run/sisyphus/sisyphus.sock"
-listen = ["127.0.0.1:7002"]
-"#,
-        )
-        .unwrap();
-        assert_eq!(
-            lists.metrics.listen,
-            vec!["127.0.0.1:8081", "172.31.0.1:8081"]
-        );
-        assert_eq!(lists.api.public.listen, vec!["172.31.0.1:7001"]);
-        assert_eq!(lists.api.admin.listen, vec!["127.0.0.1:7002"]);
-        assert_eq!(
-            lists.api.admin.unix_socket,
-            Some(PathBuf::from("/run/sisyphus/sisyphus.sock"))
-        );
-
-        // Reject empty strings inside listen.
-        assert!(Config::from_toml_str("[metrics]\nlisten = \"\"").is_err());
-        assert!(Config::from_toml_str("[api.public]\nlisten = [\"  \"]").is_err());
+}
+(clone-s3)repo "wireshark" interval="1d" {
+    sync source="https://2.na.dl.wireshark.org" {
+        append-args "rsync" "--http-base" "{source}"
     }
-
-    #[test]
-    fn resolves_three_layer_overlay_and_preserves_repo_order() {
-        let toml = r#"
-log_level = "debug"
-
-[scheduler]
-poll_interval = "15s"
-concurrent_limit = 8
-checkpoint = "/var/lib/mirror/sisyphus/checkpoint.json"
-
-[defaults.sync]
-type = "shell_script"
-retry = 5
-retry_interval = "1min"
-env = { base = "from-default", shared = "default", keep = 2, flag = true }
-
-[defaults.serve]
-mode = "default"
-no_redir_http = true
-strip_prefix = true
-show_hidden = true
-extra_directives = ["default_a", "default_b"]
-
-[presets.sync.p1]
-script = "/worker-script/rsync.sh"
-retry = 4
-env = { shared = "p1", p1_only = 10, flag = true }
-
-[presets.sync.p2]
-retry = 3
-env = { shared = "p2", p2_only = 1.5, flag = false }
-
-[presets.serve.s1]
-mode = "rsync_gateway"
-s3_bucket = "bucket-1"
-no_redir_http = false
-extra_directives = ["s1_dir"]
-
-[presets.serve.s2]
-show_hidden = "/.well-known/*"
-
-[repos."z/demo".sync]
-presets = ["p1", "p2"]
-interval = "1h"
-path = "/srv/mirror/z/demo"
-source = "rsync://example.com/demo"
-rlimit_mem = "512MiB"
-env = { keep = 4, repo_only = "ok" }
-
-[repos."z/demo".serve]
-presets = ["s1", "s2"]
-strip_prefix = false
-extra_directives = []
-
-[repos."z/demo".mirrorz]
-url = "/demo-custom"
-
-[repos."a.second".sync]
-type = "external"
-"#;
-
-        let cfg = Config::from_toml_str(toml).unwrap();
-        assert_eq!(cfg.scheduler.poll_interval, TimeSpan::from_secs(15));
-        assert_eq!(cfg.repos.len(), 2);
-        // Declaration order is preserved (z/demo before a.second, not alphabetical).
-        assert_eq!(cfg.repos[0].name, "z/demo");
-        assert_eq!(cfg.repos[1].name, "a.second");
-
-        let repo = &cfg.repos[0];
-        assert!(!repo.disabled);
-        assert!(!repo.hidden);
-
-        // Sync overlay: defaults -> p1 -> p2 -> repo
-        assert_eq!(repo.sync.sync_type, SyncType::ShellScript);
-        assert_eq!(repo.sync.script.as_deref(), Some("/worker-script/rsync.sh"));
-        assert_eq!(repo.sync.interval, Some(SyncInterval::from_secs(3600)));
-        assert_eq!(repo.sync.retry, Some(3));
-        assert_eq!(repo.sync.retry_interval, Some(TimeSpan::from_secs(60)));
-        assert_eq!(repo.sync.rlimit_mem.as_deref(), Some("512MiB"));
-        assert_eq!(repo.sync.rlimit_mem_bytes, Some(512 * 1024 * 1024));
-        assert_eq!(repo.sync.path.as_deref(), Some("/srv/mirror/z/demo"));
-        assert_eq!(
-            repo.sync.env.get("base"),
-            Some(&ScalarValue::Str("from-default".to_owned()))
-        );
-        assert_eq!(
-            repo.sync.env.get("shared"),
-            Some(&ScalarValue::Str("p2".to_owned()))
-        );
-        assert_eq!(repo.sync.env.get("keep"), Some(&ScalarValue::Int(4)));
-        assert_eq!(repo.sync.env.get("p1_only"), Some(&ScalarValue::Int(10)));
-        assert_eq!(repo.sync.env.get("p2_only"), Some(&ScalarValue::Float(1.5)));
-        assert_eq!(repo.sync.env.get("flag"), Some(&ScalarValue::Bool(false)));
-        assert_eq!(repo.sync.env.get("flag").unwrap().to_env_value(), None);
-        assert_eq!(
-            repo.sync.env.get("repo_only"),
-            Some(&ScalarValue::Str("ok".to_owned()))
-        );
-
-        // Serve overlay: defaults -> s1 -> s2 -> repo
-        assert_eq!(repo.serve.mode, ServeMode::RsyncGateway);
-        assert_eq!(repo.serve.path.as_deref(), Some("/srv/mirror/z/demo"));
-        assert_eq!(repo.serve.s3_bucket.as_deref(), Some("bucket-1"));
-        assert!(!repo.serve.no_redir_http);
-        assert!(!repo.serve.strip_prefix);
-        assert_eq!(
-            repo.serve.show_hidden,
-            ShowHidden::Path("/.well-known/*".to_owned())
-        );
-        assert!(repo.serve.extra_directives.is_empty());
-        assert_eq!(repo.mirrorz.url.as_deref(), Some("/demo-custom"));
-        assert_eq!(repo.mirrorz.link_to, None);
-
-        // Derived runs_dir from scheduler.checkpoint
-        assert_eq!(
-            cfg.executor.systemd.runs_dir,
-            Some(PathBuf::from("/var/lib/mirror/sisyphus/runs"))
-        );
-
-        // JSON parity export works and contains expected fields
-        let json = serde_json::to_value(cfg.resolved_repos_view()).unwrap();
-        assert_eq!(json["repos"][0]["name"], "z/demo");
-        assert_eq!(json["repos"][0]["sync"]["type"], "shell_script");
-        assert_eq!(json["repos"][0]["serve"]["path"], "/srv/mirror/z/demo");
-        assert_eq!(json["repos"][0]["serve"]["mode"], "rsync_gateway");
-        assert_eq!(json["repos"][0]["mirrorz"]["url"], "/demo-custom");
-        assert_eq!(json["repos"][0]["hidden"], false);
-        assert_eq!(json["repos"][0]["disabled"], false);
-    }
-
-    #[test]
-    fn serve_path_explicit_overrides_sync_path() {
-        let toml = r#"
-[repos.custom-serve-path.sync]
-type = "shell_script"
-script = "/worker-script/test.sh"
-interval = "1min"
-path = "/srv/mirror/sync-dir"
-
-[repos.custom-serve-path.serve]
-path = "/srv/mirror/serve-dir"
-"#;
-        let cfg = Config::from_toml_str(toml).unwrap();
-        assert_eq!(
-            cfg.repos[0].sync.path.as_deref(),
-            Some("/srv/mirror/sync-dir")
-        );
-        assert_eq!(
-            cfg.repos[0].serve.path.as_deref(),
-            Some("/srv/mirror/serve-dir")
-        );
-    }
-
-    #[test]
-    fn shell_script_requires_script_and_interval_external_needs_neither() {
-        let external_ok = r#"
-[repos.ext]
-disabled = true
-
-[repos.ext.sync]
-type = "external"
-path = "/srv/mirror/ext"
-"#;
-        let cfg = Config::from_toml_str(external_ok).unwrap();
-        assert_eq!(cfg.repos[0].sync.sync_type, SyncType::External);
-        assert_eq!(cfg.repos[0].sync.script, None);
-        assert_eq!(cfg.repos[0].sync.interval, None);
-        assert_eq!(cfg.repos[0].serve.path.as_deref(), Some("/srv/mirror/ext"));
-
-        let missing_script = r#"
-[repos.bad1.sync]
-type = "shell_script"
-interval = "1min"
-"#;
-        assert!(Config::from_toml_str(missing_script).is_err());
-
-        let missing_interval = r#"
-[repos.bad2.sync]
-type = "shell_script"
-script = "/worker-script/a.sh"
-"#;
-        assert!(Config::from_toml_str(missing_interval).is_err());
-
-        let zero_interval = r#"
-[repos.bad3.sync]
-type = "shell_script"
-script = "/worker-script/a.sh"
-interval = "0s"
-"#;
-        assert!(Config::from_toml_str(zero_interval).is_err());
-    }
-
-    #[test]
-    fn parses_systemd_time_spans_calendar_events_and_rejects_legacy_integers() {
-        let toml = r#"
-[scheduler]
-poll_interval = "10s"
-
-[executor.systemd]
-record_missing_grace = "1min 30s"
-
-[defaults.sync]
-type = "shell_script"
-retry_interval = "45s"
-
-[repos.timespan-repo.sync]
-script = "/worker-script/a.sh"
-interval = "6h"
-
-[repos.calendar-repo.sync]
-script = "/worker-script/b.sh"
-interval = "daily UTC"
-retry_interval = "0s"
-
-[repos.unitless-str-repo.sync]
-script = "/worker-script/c.sh"
-interval = "3600"
-retry_interval = "60"
-"#;
-        let cfg = Config::from_toml_str(toml).unwrap();
-        assert_eq!(cfg.scheduler.poll_interval, TimeSpan::from_secs(10));
-        assert_eq!(
-            cfg.executor.systemd.record_missing_grace,
-            TimeSpan::from_secs(90)
-        );
-        assert_eq!(
-            cfg.repos[0].sync.interval,
-            Some(SyncInterval::from_secs(21_600))
-        );
-        assert_eq!(
-            cfg.repos[0].sync.retry_interval,
-            Some(TimeSpan::from_secs(45))
-        );
-        assert_eq!(
-            cfg.repos[1].sync.interval.as_ref().map(ToString::to_string),
-            Some("*-*-* 00:00:00 UTC".to_owned())
-        );
-        assert_eq!(cfg.repos[1].sync.retry_interval, Some(TimeSpan::ZERO));
-        assert_eq!(
-            cfg.repos[2].sync.interval,
-            Some(SyncInterval::from_secs(3600))
-        );
-        assert_eq!(
-            cfg.repos[2].sync.retry_interval,
-            Some(TimeSpan::from_secs(60))
-        );
-
-        // Legacy TOML integers, calendar expressions in non-sync fields, and zero values are rejected.
-        for bad in [
-            r#"[scheduler]
-poll_interval = 10"#,
-            r#"[scheduler]
-poll_interval = "daily""#,
-            r#"[scheduler]
-poll_interval = "0s""#,
-            r#"[executor.systemd]
-record_missing_grace = 30"#,
-            r#"[executor.systemd]
-record_missing_grace = "daily""#,
-            r#"[executor.systemd]
-record_missing_grace = "0s""#,
-            r#"[defaults.sync]
-retry_interval = 60"#,
-            r#"[defaults.sync]
-retry_interval = "daily""#,
-            r#"[presets.sync.unused]
-interval = "0s""#,
-            r#"[repos.legacy-int.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = 3600"#,
-            r#"[repos.bad-cal.sync]
-type = "shell_script"
-script = "/bin/true"
-interval = "*/6:00""#,
-        ] {
-            assert!(
-                Config::from_toml_str(bad).is_err(),
-                "expected error for {bad:?}"
-            );
+}
+(clone-s3)repo "homebrew-bottles" interval="6h" prefix="homebrew-bottles/bottles" {
+    sync timeout="12h" {
+        append-args {
+            - "--concurrent-transfer" "4"
+            - "homebrew"
         }
     }
-
-    #[test]
-    fn rejects_unknown_and_legacy_fields_with_path() {
-        for legacy in [
-            "unknown_top = 1",
-            r#"interval = "10s""#,
-            "concurrent_limit = 5",
-            r#"checkpoint = "/data/checkpoint.json""#,
-            r#"exporter_address = ":8081""#,
-            r#"[json_api]
-address = ":7001""#,
-            r#"[executor.systemd]
-metrics_poll_interval = "15s""#,
-            r#"[[repos]]
-name = "a"
-[repos.sync]
-type = "external""#,
-            r#"[repos.a]
-name = "a"
-[repos.a.sync]
-type = "external""#,
-        ] {
-            let err = Config::from_toml_str(legacy).unwrap_err();
-            assert!(
-                matches!(err, ConfigError::Schema { .. }),
-                "expected Schema error for {legacy:?}, got {err:?}"
-            );
-        }
-
-        let bad_repo_field = r#"
-[repos.a]
-typo_field = true
-[repos.a.sync]
-type = "external"
-"#;
-        let err = Config::from_toml_str(bad_repo_field).unwrap_err();
-        match err {
-            ConfigError::Schema { path, .. } => assert!(path.contains("repos"), "path={path}"),
-            other => panic!("expected Schema error, got {other:?}"),
-        }
-
-        let bad_preset_field = r#"
-[presets.sync.p1]
-presets = ["nested_disallowed"]
-"#;
-        assert!(matches!(
-            Config::from_toml_str(bad_preset_field).unwrap_err(),
-            ConfigError::Schema { .. }
-        ));
+}
+(ftp-redir)repo "fedora/linux"
+(redir)repo "custom" target="{scheme}://other.example/{name}"
+repo "crates.io-index" {
+    sync script="/opt/mirror-workers/bin/crates-io-index" interval="1h" path="/srv/mirror/{name}" {
+        env state_dir="/srv/mirror/.state/crates" dl_url="https://m.example/{crate}/{version}.crate"
     }
-
-    #[test]
-    fn rejects_unknown_preset_and_duplicate_or_blank_repo_name() {
-        let unknown_sync_preset = r#"
-[repos.a.sync]
-type = "external"
-presets = ["does_not_exist"]
-"#;
-        assert!(matches!(
-            Config::from_toml_str(unknown_sync_preset).unwrap_err(),
-            ConfigError::Validation(_)
-        ));
-
-        let unknown_serve_preset = r#"
-[repos.a.sync]
-type = "external"
-[repos.a.serve]
-presets = ["missing_serve"]
-"#;
-        assert!(matches!(
-            Config::from_toml_str(unknown_serve_preset).unwrap_err(),
-            ConfigError::Validation(_)
-        ));
-
-        let duplicate = r#"
-[repos.dup.sync]
-type = "external"
-[repos.dup.sync]
-type = "external"
-"#;
-        assert!(Config::from_toml_str(duplicate).is_err());
-
-        let blank_name = r#"
-[repos."   ".sync]
-type = "external"
-"#;
-        assert!(matches!(
-            Config::from_toml_str(blank_name).unwrap_err(),
-            ConfigError::Validation(_)
-        ));
-    }
-
-    #[test]
-    fn rejects_reserved_and_invalid_env_keys_and_non_scalar_values() {
-        for reserved in RESERVED_ENV_KEYS {
-            let toml = format!(
-                r#"
-[repos.a.sync]
-type = "external"
-env = {{ {reserved} = "x" }}
-"#
-            );
-            assert!(
-                matches!(
-                    Config::from_toml_str(&toml).unwrap_err(),
-                    ConfigError::Validation(_)
-                ),
-                "expected reserved key {reserved:?} to fail"
-            );
-        }
-
-        for bad_key in ["\"\"", "\"1abc\"", "\"foo-bar\"", "\"a b\"", "\"a=b\""] {
-            let toml = format!(
-                r#"
-[repos.a.sync]
-type = "external"
-[repos.a.sync.env]
-{bad_key} = "x"
-"#
-            );
-            assert!(
-                Config::from_toml_str(&toml).is_err(),
-                "expected invalid key {bad_key} to fail"
-            );
-        }
-
-        for bad_val in [
-            "{ nested = 1 }",
-            "[1, 2]",
-            "2025-01-01",
-            "nan",
-            "inf",
-            "-inf",
-            r#""abc\u0000def""#,
-        ] {
-            let toml = format!(
-                r#"
-[repos.a.sync]
-type = "external"
-[repos.a.sync.env]
-foo = {bad_val}
-"#
-            );
-            assert!(
-                Config::from_toml_str(&toml).is_err(),
-                "expected invalid env value {bad_val} to fail"
-            );
+    serve {
+        extra-directives {
+            - #"header Cache-Control "public, max-age=60""#
         }
     }
-
-    #[test]
-    fn rejects_nul_in_strings_and_invalid_systemd_config() {
-        let nul_name = r#"
-[repos."a\u0000b".sync]
-type = "external"
-"#;
-        assert!(Config::from_toml_str(nul_name).is_err());
-
-        let bad_template = r#"
-[executor]
-backend = "systemd"
-[executor.systemd]
-unit_template = "sisyphus-%n@.service"
-runs_dir = "/tmp/runs"
-"#;
-        assert!(matches!(
-            Config::from_toml_str(bad_template).unwrap_err(),
-            ConfigError::SystemdNaming(_)
-        ));
-
-        let missing_runs_dir = r#"
-[executor]
-backend = "systemd"
-"#;
-        assert!(matches!(
-            Config::from_toml_str(missing_runs_dir).unwrap_err(),
-            ConfigError::Validation(_)
-        ));
-    }
-
-    #[test]
-    fn load_file_applies_cli_overrides() {
-        let mut file = NamedTempFile::new().unwrap();
-        writeln!(
-            file,
-            r#"
-[scheduler]
-poll_interval = "10s"
-
-[executor]
-backend = "local"
-
-[repos.test.sync]
-type = "shell_script"
-script = "/worker-script/test.sh"
-interval = "1h"
-"#
-        )
-        .unwrap();
-
-        let overrides = CliOverrides {
-            log_level: Some(LogLevel::Warn),
-            checkpoint: Some(PathBuf::from("/var/lib/mirror/sisyphus/checkpoint.json")),
-            backend: Some(Backend::Systemd),
-            systemd_template: Some("sisyphus-sync-test@.service".to_owned()),
-            systemd_slice: Some("sisyphus-sync-test.slice".to_owned()),
-            runs_dir: None, // should derive from overridden checkpoint
-            metrics_listen: Some(vec!["127.0.0.1:8081".to_owned()]),
-            public_api_listen: Some(vec!["127.0.0.1:7001".to_owned()]),
-            admin_api_listen: None,
-            admin_unix_socket: Some(PathBuf::from("/run/sisyphus/admin.sock")),
-        };
-
-        let cfg = Config::load_file(file.path(), &overrides).unwrap();
-        assert_eq!(cfg.log_level, LogLevel::Warn);
+}
+"##;
+        let cfg = Config::from_kdl_str(kdl).expect("valid KDL config");
+        assert_eq!(cfg.log_level, LogLevel::Debug);
+        assert_eq!(cfg.scheduler.concurrent_limit, 8);
         assert_eq!(cfg.executor.backend, Backend::Systemd);
+        assert!(cfg.executor.systemd.stop_on_exit);
         assert_eq!(
-            cfg.executor.systemd.unit_template,
-            "sisyphus-sync-test@.service"
+            cfg.executor.systemd.runs_dir.as_deref(),
+            Some(Path::new("/var/lib/sisyphus/runs"))
         );
-        assert_eq!(cfg.executor.systemd.slice, "sisyphus-sync-test.slice");
+
+        let alma = cfg.find_repo("almalinux").unwrap();
+        assert_eq!(alma.sync.sync_type, SyncType::Command);
+        assert_eq!(alma.sync.path.as_deref(), Some("/srv/mirror/almalinux"));
+        assert_eq!(alma.serve.path.as_deref(), Some("/srv/mirror/almalinux"));
+        assert_eq!(alma.sync.effective_max_attempts(), 5);
+        assert_eq!(alma.sync.timeout, Some(TimeSpan::from_secs(6 * 3600)));
+
+        let arch = cfg.find_repo("archlinux").unwrap();
+        assert_eq!(arch.sync.path.as_deref(), Some("/srv/mirror/pub/arch"));
+        assert_eq!(arch.serve.path.as_deref(), Some("/srv/mirror/archlinux"));
+        assert!(arch.serve.no_redir_http);
+        assert_eq!(arch.sync.args, vec!["-6", "--exclude", "deltachat*"]);
         assert_eq!(
-            cfg.executor.systemd.runs_dir,
-            Some(PathBuf::from("/var/lib/mirror/sisyphus/runs"))
+            arch.sync
+                .env
+                .get("use_proxy")
+                .map(ScalarValue::to_env_value),
+            Some("0".to_owned())
         );
-        assert_eq!(cfg.api.public.listen, vec!["127.0.0.1:7001"]);
-        assert!(cfg.api.admin.listen.is_empty());
+
+        let ws = cfg.find_repo("wireshark").unwrap();
         assert_eq!(
-            cfg.api.admin.unix_socket,
-            Some(PathBuf::from("/run/sisyphus/admin.sock"))
+            ws.sync.args,
+            vec![
+                "--workers",
+                "4",
+                "--s3-prefix",
+                "wireshark",
+                "rsync",
+                "--http-base",
+                "https://2.na.dl.wireshark.org"
+            ]
         );
-        assert_eq!(cfg.metrics.listen, vec!["127.0.0.1:8081"]);
+
+        let hb = cfg.find_repo("homebrew-bottles").unwrap();
+        assert_eq!(
+            hb.sync.args,
+            vec![
+                "--workers",
+                "4",
+                "--s3-prefix",
+                "homebrew-bottles/bottles",
+                "--concurrent-transfer",
+                "4",
+                "homebrew"
+            ]
+        );
+        assert_eq!(hb.sync.timeout, Some(TimeSpan::from_secs(12 * 3600)));
+
+        let fed = cfg.find_repo("fedora/linux").unwrap();
+        assert_eq!(fed.sync.sync_type, SyncType::External);
+        assert!(fed.sync.max_attempts.is_none());
+        assert_eq!(
+            fed.serve.target.as_deref(),
+            Some("{scheme}://ftp.sjtu.edu.cn/fedora/linux")
+        );
+
+        // Single-pass: caller-supplied `{scheme}` and `{name}` in `target` are NOT re-expanded!
+        let custom = cfg.find_repo("custom").unwrap();
+        assert_eq!(
+            custom.serve.target.as_deref(),
+            Some("{scheme}://other.example/{name}")
+        );
+
+        let crates = cfg.find_repo("crates.io-index").unwrap();
+        assert_eq!(
+            crates.sync.env.get("dl_url"),
+            Some(&ScalarValue::Str(
+                "https://m.example/{crate}/{version}.crate".to_owned()
+            ))
+        );
+        assert_eq!(
+            crates.serve.extra_directives,
+            vec![r#"header Cache-Control "public, max-age=60""#]
+        );
+        assert!(
+            cfg.declared_storage_paths
+                .iter()
+                .any(|p| p.field == "repos.crates.io-index.sync.env.state_dir"
+                    && p.path == "/srv/mirror/.state/crates")
+        );
     }
 
     #[test]
-    fn collects_declared_storage_paths_including_defaults_and_unused_presets() {
-        let toml = r#"
-[defaults.sync]
-path = "/srv/default-sync"
-env = { mirror_path = "/srv/default-mirror", tmp_path = "/srv/default-tmp" }
+    fn loads_multiple_layered_kdl_files_and_rejects_cross_file_duplicates() {
+        let mut f_runtime = NamedTempFile::new().unwrap();
+        writeln!(
+            f_runtime,
+            r#"
+log-level warn
+scheduler poll-interval="5s" concurrent-limit=12
+"#
+        )
+        .unwrap();
 
-[defaults.serve]
-path = "/srv/default-serve"
+        let mut f_templates = NamedTempFile::new().unwrap();
+        writeln!(
+            f_templates,
+            r#"
+defaults {{
+    sync max-attempts=4 retry-interval="30s"
+}}
+template "rsync" {{
+    param "source"
+    param "interval" default="6h"
+    sync script="/bin/rsync" source="{{source}}" interval="{{interval}}" path="/srv/mirror/{{name}}"
+}}
+"#
+        )
+        .unwrap();
 
-[presets.sync.unused_sync]
-path = "/srv/unused-sync"
-env = { apt_mirror_path = "/srv/unused-apt" }
+        let mut f_site = NamedTempFile::new().unwrap();
+        writeln!(
+            f_site,
+            r#"
+(rsync)repo "debian" source="rsync://deb.example/debian/"
+"#
+        )
+        .unwrap();
 
-[presets.serve.unused_serve]
-path = "/srv/unused-serve"
+        let cfg = Config::load_files(
+            &[f_runtime.path(), f_templates.path(), f_site.path()],
+            &CliOverrides::default(),
+        )
+        .expect("layered KDL files should load");
+        assert_eq!(cfg.log_level, LogLevel::Warn);
+        assert_eq!(cfg.scheduler.concurrent_limit, 12);
+        let deb = cfg.find_repo("debian").unwrap();
+        assert_eq!(deb.sync.effective_max_attempts(), 4);
+        assert_eq!(deb.sync.path.as_deref(), Some("/srv/mirror/debian"));
 
-[repos.alpha.sync]
-type = "shell_script"
-script = "/worker-script/test.sh"
-interval = "1min"
-path = "/srv/alpha-sync"
-env = { mirror_path = "/srv/alpha-mirror", apt_mirror_path = "/srv/alpha-apt", tmp_path = "/srv/alpha-tmp", other = "ignored" }
+        // Duplicate repo across files must fail.
+        let err = Config::load_files(
+            &[f_templates.path(), f_site.path(), f_site.path()],
+            &CliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("duplicate repo"), "got: {err}");
+    }
 
-[repos.alpha.serve]
-path = "/srv/alpha-serve"
+    #[test]
+    fn null_clears_inherited_optional_fields_and_env_keys() {
+        let kdl = r#"
+template "base" {
+    sync script="/bin/true" interval="1h" timeout="4h" {
+        env keep=1 proxy=#true
+    }
+}
+(base)repo "demo" {
+    sync timeout=#null {
+        env proxy=#null
+    }
+}
 "#;
-
-        let cfg = Config::from_toml_str(toml).unwrap();
-        let expected = vec![
-            DeclaredStoragePath {
-                field: "defaults.sync.path".to_owned(),
-                path: "/srv/default-sync".to_owned(),
-            },
-            DeclaredStoragePath {
-                field: "defaults.sync.env.mirror_path".to_owned(),
-                path: "/srv/default-mirror".to_owned(),
-            },
-            DeclaredStoragePath {
-                field: "defaults.sync.env.tmp_path".to_owned(),
-                path: "/srv/default-tmp".to_owned(),
-            },
-            DeclaredStoragePath {
-                field: "defaults.serve.path".to_owned(),
-                path: "/srv/default-serve".to_owned(),
-            },
-            DeclaredStoragePath {
-                field: "presets.sync.unused_sync.path".to_owned(),
-                path: "/srv/unused-sync".to_owned(),
-            },
-            DeclaredStoragePath {
-                field: "presets.sync.unused_sync.env.apt_mirror_path".to_owned(),
-                path: "/srv/unused-apt".to_owned(),
-            },
-            DeclaredStoragePath {
-                field: "presets.serve.unused_serve.path".to_owned(),
-                path: "/srv/unused-serve".to_owned(),
-            },
-            DeclaredStoragePath {
-                field: "repos.alpha.sync.path".to_owned(),
-                path: "/srv/alpha-sync".to_owned(),
-            },
-            DeclaredStoragePath {
-                field: "repos.alpha.sync.env.mirror_path".to_owned(),
-                path: "/srv/alpha-mirror".to_owned(),
-            },
-            DeclaredStoragePath {
-                field: "repos.alpha.sync.env.apt_mirror_path".to_owned(),
-                path: "/srv/alpha-apt".to_owned(),
-            },
-            DeclaredStoragePath {
-                field: "repos.alpha.sync.env.tmp_path".to_owned(),
-                path: "/srv/alpha-tmp".to_owned(),
-            },
-            DeclaredStoragePath {
-                field: "repos.alpha.serve.path".to_owned(),
-                path: "/srv/alpha-serve".to_owned(),
-            },
-        ];
-        assert_eq!(cfg.declared_storage_paths, expected);
-
-        let serialized = serde_json::to_value(&cfg).unwrap();
-        assert_eq!(
-            serialized["declared_storage_paths"]
-                .as_array()
-                .unwrap()
-                .len(),
-            expected.len()
-        );
-        assert_eq!(
-            serialized["declared_storage_paths"][4]["field"],
-            "presets.sync.unused_sync.path"
-        );
-        assert_eq!(
-            serialized["declared_storage_paths"][4]["path"],
-            "/srv/unused-sync"
-        );
+        let cfg = Config::from_kdl_str(kdl).unwrap();
+        let demo = cfg.find_repo("demo").unwrap();
+        assert!(demo.sync.timeout.is_none());
+        assert_eq!(demo.sync.env.get("keep"), Some(&ScalarValue::Int(1)));
+        assert!(!demo.sync.env.contains_key("proxy"));
     }
 
     #[test]
-    fn rejects_non_string_storage_env_values() {
-        for case in [
-            r#"[defaults.sync.env]
-mirror_path = true
-"#,
-            r#"[presets.sync.unused.env]
-apt_mirror_path = 123
-"#,
-            r#"[repos.a.sync]
-type = "external"
-env = { tmp_path = false }
-"#,
-            r#"[repos.b.sync]
-type = "external"
-env = { mirror_path = 1.5 }
-"#,
-        ] {
-            let err = Config::from_toml_str(case).unwrap_err();
-            assert!(
-                matches!(err, ConfigError::Validation(_)),
-                "expected Validation error for {case:?}, got {err:?}"
-            );
+    fn systemd_requires_checkpoint_after_overrides_even_with_runs_dir() {
+        let kdl = r#"executor systemd runs-dir="/runs""#;
+        for input in [kdl, "executor systemd"] {
+            let err = Config::from_kdl_str(input).unwrap_err();
+            assert!(err.to_string().contains("scheduler.checkpoint"), "{err}");
         }
+
+        let mut overrides = CliOverrides {
+            backend: Some(Backend::Local),
+            ..Default::default()
+        };
+        let local = Config::from_kdl_str_with_overrides(kdl, &overrides).unwrap();
+        assert!(local.scheduler.checkpoint.is_none());
+        let catalog = r#"repo "demo" { sync external }"#;
+        assert!(
+            Config::from_kdl_str(catalog)
+                .unwrap()
+                .scheduler
+                .checkpoint
+                .is_none()
+        );
+
+        overrides.backend = Some(Backend::Systemd);
+        overrides.runs_dir = Some("/runs".into());
+        let err = Config::from_kdl_str_with_overrides(catalog, &overrides).unwrap_err();
+        assert!(err.to_string().contains("scheduler.checkpoint"), "{err}");
+        overrides.checkpoint = Some("/state/checkpoint.json".into());
+        let cfg =
+            Config::from_kdl_str_with_overrides("scheduler checkpoint=#null", &overrides).unwrap();
+        assert_eq!(cfg.scheduler.checkpoint, overrides.checkpoint);
+        assert_eq!(cfg.executor.systemd.runs_dir, overrides.runs_dir);
+    }
+
+    #[test]
+    fn zero_retry_interval_is_an_immediate_retry() {
+        let kdl = r#"
+defaults { sync retry-interval="0s" }
+template "command" { sync script="/bin/true" interval="1h" }
+(command)repo "inherited"
+(command)repo "explicit" { sync retry-interval="0s" }
+"#;
+        let cfg = Config::from_kdl_str(kdl).unwrap();
+        for name in ["inherited", "explicit"] {
+            let sync = &cfg.find_repo(name).unwrap().sync;
+            assert_eq!(sync.effective_retry_interval(), TimeSpan::ZERO);
+        }
+        assert!(Config::from_kdl_str(&kdl.replace("0s", "invalid")).is_err());
+        assert!(Config::from_kdl_str(&kdl.replace("1h", "0s")).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_semantics_and_cycles() {
+        // Unknown template
+        assert!(Config::from_kdl_str(r#"(nope)repo "a""#).is_err());
+        // Missing required param
+        assert!(
+            Config::from_kdl_str(
+                r#"
+template "t" { param "x"; sync script="/bin/true" interval="1h" source="{x}" }
+(t)repo "a"
+"#
+            )
+            .is_err()
+        );
+        // Template extends cycle
+        assert!(
+            Config::from_kdl_str(
+                r#"
+template "a" extends="b"
+template "b" extends="a"
+"#
+            )
+            .is_err()
+        );
+        // External combined with script
+        assert!(
+            Config::from_kdl_str(
+                r#"
+template "ext" { sync external }
+(ext)repo "a" { sync script="/bin/true" interval="1h" }
+"#
+            )
+            .is_err()
+        );
+        // Redir missing target
+        assert!(Config::from_kdl_str(r#"repo "a" { sync external; serve redir }"#).is_err());
+        // Broken mirrorz link-to & cycle
+        assert!(
+            Config::from_kdl_str(r#"repo "a" { sync external; mirrorz link-to="missing" }"#)
+                .is_err()
+        );
+        assert!(
+            Config::from_kdl_str(
+                r#"
+repo "a" { sync external; mirrorz link-to="b" }
+repo "b" { sync external; mirrorz link-to="a" }
+"#
+            )
+            .is_err()
+        );
+        // Path traversal repo name
+        assert!(Config::from_kdl_str(r#"repo "../evil" { sync external }"#).is_err());
+        // Kebab-case env key rejected
+        assert!(
+            Config::from_kdl_str(
+                r#"repo "a" { sync script="/bin/true" interval="1h" { env use-proxy=#true } }"#
+            )
+            .is_err()
+        );
+        // Unset `{source}` referenced in args
+        assert!(
+            Config::from_kdl_str(
+                r#"repo "a" { sync script="/bin/true" interval="1h" { args "{source}" } }"#
+            )
+            .is_err()
+        );
     }
 }

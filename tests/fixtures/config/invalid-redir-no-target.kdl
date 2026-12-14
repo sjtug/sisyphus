@@ -1,0 +1,1 @@
+repo "a" { sync external; serve redir }

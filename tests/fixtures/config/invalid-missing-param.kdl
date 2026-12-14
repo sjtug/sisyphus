@@ -1,0 +1,2 @@
+template "t" { param "src"; sync script="/bin/true" interval="1h" source="{src}" }
+(t)repo "a"

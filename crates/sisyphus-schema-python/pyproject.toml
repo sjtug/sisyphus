@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "sisyphus-schema"
 dynamic = ["version"]
-description = "Python bindings for the canonical sisyphus TOML configuration schema loader"
+description = "Python bindings for the canonical sisyphus KDL configuration schema loader"
 requires-python = ">=3.11"
 classifiers = [
     "Programming Language :: Rust",

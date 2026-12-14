@@ -51,12 +51,11 @@ impl LocalRunner {
     }
 
     /// Spawns a local sync process for `repo`, returning its synthetic invocation ID.
-    pub fn spawn(&self, repo: ResolvedRepo) -> Result<String, String> {
+    pub fn spawn(&self, repo: ResolvedRepo) -> Result<(String, DateTime<Utc>), String> {
         let prepared = prepare_command(&repo, std::env::vars_os()).map_err(|e| e.to_string())?;
         let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let invocation_id = format!("local-{seq:026x}");
         let worker = repo.name.clone();
-        let start_time = Utc::now();
 
         let mut cmd = Command::new(&prepared.program);
         cmd.args(&prepared.args)
@@ -66,6 +65,9 @@ impl LocalRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         #[cfg(unix)]
         if let Some(limit_bytes) = prepared.rlimit_mem_bytes {
@@ -81,6 +83,7 @@ impl LocalRunner {
         let mut child = cmd
             .spawn()
             .map_err(|err| format!("failed to spawn {:?}: {err}", prepared.program))?;
+        let start_time = Utc::now();
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -105,14 +108,12 @@ impl LocalRunner {
 
             let mut canceled = false;
             let status_res = tokio::select! {
+                biased;
                 res = child.wait() => res,
                 _ = &mut stop_rx => {
                     canceled = true;
-                    debug!(worker = %worker, "stopping local worker process");
-                    if let Err(err) = child.kill().await {
-                        warn!(worker = %worker, error = %err, "failed to kill local worker");
-                    }
-                    child.wait().await
+                    debug!(worker = %worker, "stopping local process group");
+                    terminate(&mut child).await
                 }
             };
 
@@ -121,9 +122,8 @@ impl LocalRunner {
                 map.remove(&worker);
             }
 
-            let stdout = stdout_task.await.unwrap_or_default();
-            let stderr = stderr_task.await.unwrap_or_default();
             let finish_time = Utc::now();
+            let (stdout, stderr) = tokio::join!(finish_tail(stdout_task), finish_tail(stderr_task));
             let duration_ns = (finish_time - start_time)
                 .num_nanoseconds()
                 .and_then(|ns| u64::try_from(ns).ok())
@@ -170,7 +170,7 @@ impl LocalRunner {
             let _ = wake_tx.try_send(());
         });
 
-        Ok(invocation_id)
+        Ok((invocation_id, start_time))
     }
 
     /// Signals an active local worker to terminate, returning `true` if a live handle existed.
@@ -213,6 +213,44 @@ impl LocalRunner {
     }
 }
 
+/// Keep the leader unreaped through the grace period: descendants may
+/// ignore SIGTERM, and the group ID cannot be reused before we signal it.
+#[cfg(unix)]
+async fn terminate(child: &mut tokio::process::Child) -> std::io::Result<std::process::ExitStatus> {
+    if let Some(pid) = child.id() {
+        let signal = |sig| {
+            // SAFETY: the child is the leader of its own process group.
+            if unsafe { libc::killpg(pid as libc::pid_t, sig) } != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ESRCH) {
+                    warn!(pid, error = %err, "failed to signal process group");
+                }
+            }
+        };
+        signal(libc::SIGTERM);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        signal(libc::SIGKILL);
+    }
+    child.wait().await
+}
+
+#[cfg(not(unix))]
+async fn terminate(child: &mut tokio::process::Child) -> std::io::Result<std::process::ExitStatus> {
+    child.start_kill()?;
+    child.wait().await
+}
+
+// A detached process inheriting a pipe must not hold a slot forever.
+async fn finish_tail(mut task: tokio::task::JoinHandle<Vec<String>>) -> Vec<String> {
+    match tokio::time::timeout(std::time::Duration::from_secs(1), &mut task).await {
+        Ok(lines) => lines.unwrap_or_default(),
+        Err(_) => {
+            task.abort();
+            Vec::new()
+        }
+    }
+}
+
 async fn capture_tail<R>(pipe: Option<R>) -> Vec<String>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -229,4 +267,33 @@ where
         ring.push_back(line);
     }
     ring.into_iter().collect()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[tokio::test]
+    async fn termination_reaps_leader_and_kills_stubborn_descendant() {
+        let mut child = Command::new("sh")
+            .args(["-c", "trap '' TERM; sleep 60 & echo ready; wait"])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
+        let status = terminate(&mut child).await.unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(child.id().is_none());
+        // The descendant inherited stdout; EOF means it was stopped too.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+    }
 }

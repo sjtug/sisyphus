@@ -1,5 +1,33 @@
 # Breaking Changes
 
+## v0.1.0
+
+This release replaces the legacy TOML schema with a strict **KDL v2.0.0** configuration format (`kdl` v6), introduces composable `(template)repo` templates with single-parent `extends` and repeatable `-c` layered configs, removes shell tokenization from `sisyphus exec`, stops exporting legacy `LUG_*` env vars, and strengthens durable execution semantics.
+
+### 1. KDL v2.0.0 Configuration Schema & Layered `-c` Files
+
+- TOML configuration files are no longer parsed. All runtime, template, and repository configs use strict KDL v2.0.0 (`#true`, `#false`, `#null`, `//` and `/-` comments, `#"..."#` raw strings, `kebab-case` properties except verbatim `snake_case` under `sync { env ... }`).
+- `[presets.sync.*]` / `[presets.serve.*]` are replaced by unified `template "<name>" [extends="<parent>"] { param ...; sync ...; serve ...; mirrorz ... }` instantiated via KDL node type annotations: `(<template>)repo "<name>" [param=val ...]`.
+- `-c` / `--config` is repeatable (`sisyphus serve -c runtime.kdl -c templates.kdl -c config.kdl`). Duplicate `template` or `repo` names across files fail validation.
+- Python bindings (`sisyphus_schema`) now parse KDL v2.0.0 and add `load_configs(paths)` alongside `load_config(path)` and `loads_config(text)`.
+
+### 2. Execution & Env Var Changes
+
+- `sync.type = "shell_script"` is now `command` (implicit whenever `sync` is not `sync external`); `sync.script` is a literal executable path with explicit `args` / `append-args` arrays (no `shlex` splitting or `$VAR` expansion).
+- `sync.retry` is renamed to `sync.max-attempts` (`>= 1`); `sync.timeout` is now a first-class manager-enforced attempt deadline (persisted across scheduler restarts).
+- `sisyphus exec` and the local runner export **`SISYPHUS_*` only** (inherited `LUG_*` vars are still stripped, but `LUG_*` is no longer exported). Boolean `env` entries serialize `#true` → `"1"` and `#false` → `"0"`.
+- Top-level `disabled = true` is removed: use `/-` slashdash to comment out a repo completely, `sync enabled=#false` to pause syncing while keeping serving, or `hidden=#true` to hide an entry from public summary and MirrorZ.
+- `mirrorz` gains `publish=#false` and `upstream="..."` alongside `link-to` and `url`.
+
+### 3. CLI & Durable Execution
+
+- Bare `sisyphus` now prints help instead of failing on a missing `-c`; use explicit `sisyphus serve -c ...`.
+- Added `sisyphus config check|show`, `sisyphus exec --dry-run`, `sisyphus ctl --timeout` (default `15s`), and `sisyphus completions <shell>`.
+- The systemd backend requires `scheduler.checkpoint` (or `serve --checkpoint`), even when `executor.runs-dir` is explicit. Completion records are removed only after a successful checkpoint write.
+- Systemd start and stop requests return on job acceptance, not completion. A restart can report `queued` until the old invocation exits. Attempt deadlines and draining jobs survive scheduler restarts, D-Bus subscriptions reconnect, and removed workers' metrics are pruned after draining.
+
+---
+
 ## v0.0.3
 
 This release switches all duration/schedule fields to `systemd.time(7)` syntax, reorganizes the TOML configuration layout and daemon CLI flags for clarity, and moves `config.example.toml` into `crates/sisyphus-schema/`.

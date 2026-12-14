@@ -1,0 +1,1 @@
+repo "a" { sync script="/bin/true" interval="1h" { env name="bad" } }

@@ -1,0 +1,20 @@
+[package]
+name = "sisyphus-lsp"
+version.workspace = true
+edition.workspace = true
+description = "Language Server Protocol (LSP) server for Sisyphus KDL v2.0.0 configurations"
+license = "Apache-2.0"
+
+[[bin]]
+name = "sisyphus-lsp"
+path = "src/main.rs"
+
+[dependencies]
+lsp-server = "0.10"
+lsp-types = "0.97"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sisyphus-schema = { path = "../sisyphus-schema" }
+
+[dev-dependencies]
+tempfile = "3"

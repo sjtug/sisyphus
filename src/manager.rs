@@ -6,22 +6,23 @@ use std::time::Duration;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use sisyphus_schema::config::{
-    Backend, CliOverrides, Config, ResolvedRepo, ServeMode, SyncInterval, SyncType, TimeSpan,
+    Backend, CliOverrides, Config, LogLevel, ResolvedRepo, ServeMode, SyncInterval, SyncType,
+    TimeSpan,
 };
 use thiserror::Error;
 use tokio::sync::{Mutex, mpsc, watch};
 use tracing::{debug, error, info, warn};
 
 use crate::checkpoint::{
-    Checkpoint, OutstandingLaunch, WorkerCheckpoint, load_checkpoint, push_consumed_invocation,
-    save_checkpoint,
+    Checkpoint, OutstandingLaunch, StopReason, WorkerCheckpoint, load_checkpoint,
+    push_consumed_invocation, save_checkpoint,
 };
 use crate::local_runner::{LocalCompletion, LocalRunner};
 use crate::metrics::{ManagerMetricsSnapshot, SisyphusMetrics, WorkerMetricsSnapshot};
-use crate::runlog::{PendingRecord, load_pending, remove_record};
+use crate::runlog::{PendingRecord, RunRecord, load_pending, remove_record};
 use crate::systemd::{
-    Outcome, SystemdClient, UnitState, classify_outcome, repo_from_unit_name, unit_list_pattern,
-    unit_name,
+    Outcome, SystemdClient, SystemdError, UnitState, classify_outcome, repo_from_unit_name,
+    unit_list_pattern, unit_name,
 };
 
 const DEFAULT_UNSPECIFIED_INTERVAL: TimeSpan = TimeSpan::from_secs(31_536_000); // 1 year, matching Go lug
@@ -182,8 +183,7 @@ pub enum ControlError {
 
 #[derive(Debug, Clone, Default)]
 struct LiveRuntimeStats {
-    active_state: String,
-    sub_state: String,
+    running: bool,
     stopping: bool,
     start_time: Option<DateTime<Utc>>,
     memory_current: u64,
@@ -195,10 +195,55 @@ struct LiveRuntimeStats {
     tasks_current: u64,
 }
 
-/// Flat scheduling & runtime state for a single enabled `shell_script` repository.
+/// Accounting inputs shared by local exits, durable records and systemd recovery.
+struct AttemptCompletion<'a> {
+    outcome: Outcome,
+    exit_code: Option<i32>,
+    start_time: Option<DateTime<Utc>>,
+    finish_time: DateTime<Utc>,
+    duration_ns: u64,
+    invocation_id: &'a str,
+}
+
+impl<'a> AttemptCompletion<'a> {
+    fn from_record(record: &RunRecord, invocation_id: &'a str) -> Self {
+        Self {
+            outcome: classify_outcome(
+                &record.service_result,
+                &record.exit_code,
+                record.exit_status,
+                record.outcome == Outcome::Canceled,
+            ),
+            exit_code: Some(record.exit_status),
+            start_time: record.start_time,
+            finish_time: record.finish_time,
+            duration_ns: record.duration_ns,
+            invocation_id,
+        }
+    }
+
+    fn failed_start(
+        started: DateTime<Utc>,
+        exit_code: Option<i32>,
+        invocation_id: &'a str,
+    ) -> Self {
+        Self {
+            outcome: Outcome::Fail,
+            exit_code,
+            start_time: Some(started),
+            finish_time: Utc::now(),
+            duration_ns: 0,
+            invocation_id,
+        }
+    }
+}
+
+/// Flat scheduling & runtime state for a single command repository.
 #[derive(Debug, Clone)]
 struct RepoEntry {
-    repo: ResolvedRepo,
+    name: String,
+    // None for draining jobs: restore from checkpoint without persisting scripts or env.
+    repo: Option<ResolvedRepo>,
     last_invoke_time: DateTime<Utc>,
     last_finished: Option<DateTime<Utc>>,
     result: bool,
@@ -220,13 +265,15 @@ struct RepoEntry {
 
 impl RepoEntry {
     fn from_config_and_checkpoint(
-        repo: ResolvedRepo,
+        name: String,
+        repo: Option<ResolvedRepo>,
         ckpt: Option<&WorkerCheckpoint>,
         now: DateTime<Utc>,
     ) -> Self {
         let default_past = now - ChronoDuration::days(365);
         match ckpt {
             Some(c) => Self {
+                name,
                 repo,
                 last_invoke_time: c.last_invoke_time,
                 last_finished: c.last_finished.or(Some(c.last_invoke_time)),
@@ -247,6 +294,7 @@ impl RepoEntry {
                 stderr: Vec::new(),
             },
             None => Self {
+                name,
                 repo,
                 last_invoke_time: default_past,
                 last_finished: Some(default_past),
@@ -291,11 +339,68 @@ impl RepoEntry {
         }
     }
 
+    fn adopt(&mut self, unit: &UnitState, now: DateTime<Utc>) {
+        info!(worker = %self.name, unit = %unit.name, invocation_id = %unit.invocation_id,
+            "adopted externally started systemd sync unit");
+        let timeout = self.repo.as_ref().and_then(|r| r.sync.timeout);
+        self.current_attempt = 1;
+        self.cycle_start_time = Some(unit.start_time.unwrap_or(now));
+        self.outstanding = Some(OutstandingLaunch::new(
+            unit.start_time.unwrap_or(now),
+            false,
+            1,
+            timeout,
+        ));
+        self.observe_unit(unit);
+        self.next_retry_at = None;
+    }
+
+    /// Bind live stats and the attempt budget only to the same invocation.
+    fn observe_unit(&mut self, unit: &UnitState) -> bool {
+        // StartUnit acknowledges a queued job. Its first probe can still see
+        // the previous invocation, including a lingering terminal unit.
+        if !unit.is_live() || self.consumed_invocations.contains(&unit.invocation_id) {
+            return false;
+        }
+        let out = self.outstanding.as_mut().expect("reserved launch");
+        if let Some(expected) = &out.invocation_id
+            && *expected != unit.invocation_id
+        {
+            self.live = LiveRuntimeStats::default();
+            return false;
+        }
+        let mut dirty = out.missing_since.take().is_some();
+        if out.invocation_id.is_none() && !unit.invocation_id.is_empty() {
+            out.invocation_id = Some(unit.invocation_id.clone());
+            dirty = true;
+        }
+        self.live = LiveRuntimeStats {
+            running: unit.is_running(),
+            stopping: unit.is_stopping(),
+            start_time: unit.start_time,
+            memory_current: unit.memory_current,
+            memory_anon: unit.memory_anon,
+            memory_peak: unit.memory_peak,
+            cpu_usage_nsec: unit.cpu_usage_nsec,
+            io_read_bytes: unit.io_read_bytes,
+            io_write_bytes: unit.io_write_bytes,
+            tasks_current: unit.tasks_current,
+        };
+        if unit.is_running()
+            && out.invocation_id.is_some()
+            && (unit.start_time.is_some() || unit.active_state != "activating")
+        {
+            let previous = out.deadline;
+            out.observe_start(unit.start_time);
+            dirty |= previous != out.deadline;
+        }
+        dirty
+    }
+
     fn sync_interval(&self) -> SyncInterval {
         self.repo
-            .sync
-            .interval
-            .clone()
+            .as_ref()
+            .and_then(|r| r.sync.interval.clone())
             .unwrap_or(SyncInterval::TimeSpan(DEFAULT_UNSPECIFIED_INTERVAL))
     }
 
@@ -316,11 +421,15 @@ impl RepoEntry {
     }
 
     fn retry_limit(&self) -> u32 {
-        self.repo.sync.effective_retry().max(1)
+        self.repo
+            .as_ref()
+            .map_or(1, |r| r.sync.effective_max_attempts().max(1))
     }
 
     fn retry_interval(&self) -> TimeSpan {
-        self.repo.sync.effective_retry_interval()
+        self.repo
+            .as_ref()
+            .map_or(TimeSpan::ZERO, |r| r.sync.effective_retry_interval())
     }
 
     fn retry_interval_secs(&self) -> u64 {
@@ -333,6 +442,9 @@ impl RepoEntry {
 struct ImmutableStartupConfig {
     backend: Backend,
     unit_template: String,
+    log_level: LogLevel,
+    stop_on_exit: bool,
+    record_missing_grace: TimeSpan,
     slice: String,
     runs_dir: Option<PathBuf>,
     checkpoint: Option<PathBuf>,
@@ -346,6 +458,9 @@ impl ImmutableStartupConfig {
     fn from_config(cfg: &Config) -> Self {
         Self {
             backend: cfg.executor.backend,
+            log_level: cfg.log_level,
+            stop_on_exit: cfg.executor.systemd.stop_on_exit,
+            record_missing_grace: cfg.executor.systemd.record_missing_grace,
             unit_template: cfg.executor.systemd.unit_template.clone(),
             slice: cfg.executor.systemd.slice.clone(),
             runs_dir: cfg.executor.systemd.runs_dir.clone(),
@@ -360,6 +475,23 @@ impl ImmutableStartupConfig {
     fn diff_warnings(&self, next: &Config) -> Vec<String> {
         let other = Self::from_config(next);
         let mut warnings = Vec::new();
+        for (field, changed) in [
+            ("log_level", self.log_level != other.log_level),
+            (
+                "executor.systemd.stop_on_exit",
+                self.stop_on_exit != other.stop_on_exit,
+            ),
+            (
+                "executor.systemd.record_missing_grace",
+                self.record_missing_grace != other.record_missing_grace,
+            ),
+        ] {
+            if changed {
+                warnings.push(format!(
+                    "ignoring reload change to {field} (restart required)"
+                ));
+            }
+        }
         if self.backend != other.backend {
             warnings.push(format!(
                 "ignoring reload change to executor.backend ({:?} -> {:?}; restart required)",
@@ -423,11 +555,25 @@ enum BackendRuntime {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchOrigin {
+    Manual,
+    Restart { force: bool },
+    Scheduled,
+}
+
+struct PendingLaunch {
+    worker: String,
+    origin: LaunchOrigin,
+    attempt: u32,
+}
+
 struct ManagerInner {
     running: bool,
     interval: TimeSpan,
     concurrent_limit: usize,
     checkpoint_path: Option<PathBuf>,
+    checkpoint_pending: bool,
     config_reload_timestamp: DateTime<Utc>,
     /// Enabled non-external repos in deterministic config order.
     worker_order: Vec<String>,
@@ -436,8 +582,7 @@ struct ManagerInner {
     external_repos: Vec<ResolvedRepo>,
     /// Removed or newly disabled repos that still have an active `OutstandingLaunch`.
     draining: HashMap<String, RepoEntry>,
-    /// FIFO queue of worker names waiting for a concurrency slot (retries push front).
-    pending_queue: VecDeque<String>,
+    pending_queue: VecDeque<PendingLaunch>,
     backend: BackendRuntime,
 }
 
@@ -450,6 +595,7 @@ struct ApiReadSnapshot {
     concurrent_limit: usize,
     config_reload_timestamp: DateTime<Utc>,
     pending_queue: Vec<String>,
+    draining: usize,
     summary_workers: BTreeMap<String, WorkerStatusSimple>,
     external_visible: Vec<(String, Option<String>)>,
     details: BTreeMap<String, WorkerDetail>,
@@ -461,7 +607,7 @@ pub struct Manager {
     metrics_snapshot: Arc<RwLock<ManagerMetricsSnapshot>>,
     api_snapshot: Arc<RwLock<ApiReadSnapshot>>,
     metrics: SisyphusMetrics,
-    config_path: Option<PathBuf>,
+    config_paths: Vec<PathBuf>,
     cli_overrides: CliOverrides,
     startup_immutable: ImmutableStartupConfig,
     wake_tx: mpsc::Sender<()>,
@@ -472,10 +618,13 @@ impl Manager {
     /// Creates a `Manager` configured for the `systemd` backend using `client`.
     pub fn new_systemd(
         config: Config,
-        config_path: Option<PathBuf>,
+        config_paths: Vec<PathBuf>,
         cli_overrides: CliOverrides,
         client: Arc<dyn SystemdClient>,
     ) -> Result<Arc<Self>, String> {
+        if config.scheduler.checkpoint.is_none() {
+            return Err("scheduler.checkpoint is required for the systemd backend".to_owned());
+        }
         let runs_dir = config
             .executor
             .systemd
@@ -498,22 +647,32 @@ impl Manager {
             stop_on_exit,
             record_missing_grace,
         };
-        Ok(Self::build(
+        Self::build(
             config,
-            config_path,
+            config_paths,
             cli_overrides,
             backend,
             wake_tx,
             wake_rx,
-        ))
+        )
     }
 
     /// Creates a `Manager` configured for the isolated legacy `local` backend.
     pub fn new_local(
         config: Config,
-        config_path: Option<PathBuf>,
+        config_paths: Vec<PathBuf>,
         cli_overrides: CliOverrides,
     ) -> Arc<Self> {
+        // Preserve the infallible CLI entry point, but never silently discard state.
+        Self::try_new_local(config, config_paths, cli_overrides)
+            .unwrap_or_else(|err| panic!("cannot initialize local manager: {err}"))
+    }
+
+    pub fn try_new_local(
+        config: Config,
+        config_paths: Vec<PathBuf>,
+        cli_overrides: CliOverrides,
+    ) -> Result<Arc<Self>, String> {
         let (wake_tx, wake_rx) = mpsc::channel(64);
         let (completion_tx, completion_rx) = mpsc::unbounded_channel();
         let runner = LocalRunner::new(completion_tx, wake_tx.clone());
@@ -523,7 +682,7 @@ impl Manager {
         };
         Self::build(
             config,
-            config_path,
+            config_paths,
             cli_overrides,
             backend,
             wake_tx,
@@ -533,46 +692,68 @@ impl Manager {
 
     fn build(
         config: Config,
-        config_path: Option<PathBuf>,
+        config_paths: Vec<PathBuf>,
         cli_overrides: CliOverrides,
         backend: BackendRuntime,
         wake_tx: mpsc::Sender<()>,
         wake_rx: mpsc::Receiver<()>,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, String> {
         let now = Utc::now();
         let startup_immutable = ImmutableStartupConfig::from_config(&config);
 
-        let loaded_ckpt = config
+        let mut saved = config
             .scheduler
             .checkpoint
             .as_deref()
-            .and_then(|path| match load_checkpoint(path) {
-                Ok(c) => c,
-                Err(err) => {
-                    warn!(path = ?path, error = %err, "failed to load checkpoint file; starting fresh");
-                    None
-                }
-            });
+            .map(load_checkpoint)
+            .transpose()
+            .map_err(|err| format!("failed to load checkpoint: {err}"))?
+            .flatten()
+            .unwrap_or_default()
+            .worker_info;
 
         let mut worker_order = Vec::new();
         let mut workers = HashMap::new();
         let mut external_repos = Vec::new();
 
         for repo in config.repos {
-            if repo.disabled {
-                continue;
-            }
             match repo.sync.sync_type {
                 SyncType::External => external_repos.push(repo),
-                SyncType::ShellScript => {
-                    let ckpt_entry = loaded_ckpt
-                        .as_ref()
-                        .and_then(|c| c.worker_info.get(&repo.name));
+                SyncType::Command => {
+                    if !repo.sync.enabled {
+                        continue;
+                    }
                     let name = repo.name.clone();
                     worker_order.push(name.clone());
+                    let mut ckpt = saved.remove(&name);
+                    if matches!(backend, BackendRuntime::Local { .. })
+                        && let Some(c) = &mut ckpt
+                    {
+                        // Local child handles cannot be adopted by a new process.
+                        if c.outstanding.take().is_some() {
+                            c.current_attempt = 0;
+                            c.last_outcome = Some(Outcome::Unknown);
+                        }
+                    }
                     workers.insert(
-                        name,
-                        RepoEntry::from_config_and_checkpoint(repo, ckpt_entry, now),
+                        name.clone(),
+                        RepoEntry::from_config_and_checkpoint(name, Some(repo), ckpt.as_ref(), now),
+                    );
+                }
+            }
+        }
+
+        // Both old and new checkpoints store draining reservations in worker_info.
+        // A restart can coincide with a catalog change, even without a prior reload.
+        let mut draining = HashMap::new();
+        if matches!(backend, BackendRuntime::Systemd { .. }) {
+            for (name, ckpt) in saved {
+                if ckpt.outstanding.is_some() {
+                    unit_name(&startup_immutable.unit_template, &name)
+                        .map_err(|e| e.to_string())?;
+                    draining.insert(
+                        name.clone(),
+                        RepoEntry::from_config_and_checkpoint(name, None, Some(&ckpt), now),
                     );
                 }
             }
@@ -581,18 +762,19 @@ impl Manager {
         let metrics_snapshot = Arc::new(RwLock::new(ManagerMetricsSnapshot::default()));
         let api_snapshot = Arc::new(RwLock::new(ApiReadSnapshot::default()));
         let metrics = SisyphusMetrics::new(metrics_snapshot.clone());
-        metrics.init_workers(worker_order.iter().map(String::as_str));
+        metrics.init_workers(workers.keys().chain(draining.keys()).map(String::as_str));
 
         let inner = ManagerInner {
             running: true,
             interval: config.scheduler.poll_interval,
             concurrent_limit: config.scheduler.concurrent_limit,
             checkpoint_path: config.scheduler.checkpoint,
+            checkpoint_pending: false,
             config_reload_timestamp: now,
             worker_order,
             workers,
             external_repos,
-            draining: HashMap::new(),
+            draining,
             pending_queue: VecDeque::new(),
             backend,
         };
@@ -602,7 +784,7 @@ impl Manager {
             metrics_snapshot,
             api_snapshot,
             metrics,
-            config_path,
+            config_paths,
             cli_overrides,
             startup_immutable,
             wake_tx,
@@ -614,7 +796,7 @@ impl Manager {
             mgr.refresh_snapshots_locked(&guard);
         }
 
-        mgr
+        Ok(mgr)
     }
 
     pub fn metrics(&self) -> &SisyphusMetrics {
@@ -665,7 +847,8 @@ impl Manager {
             .details
             .values()
             .filter(|w| w.running || w.stopping)
-            .count();
+            .count()
+            + snap.draining;
         let queued_workers = snap.pending_queue.len();
         let retrying_workers = snap.details.values().filter(|w| w.retrying).count();
         let total_workers = snap.details.len();
@@ -706,8 +889,8 @@ impl Manager {
     pub async fn reconcile_once(&self) -> Result<(), String> {
         let mut inner = self.inner.lock().await;
         let dirty = self.reconcile_locked(&mut inner).await?;
-        if dirty {
-            flush_checkpoint_locked(&inner);
+        if dirty || inner.checkpoint_pending {
+            self.flush_checkpoint_locked(&mut inner)?;
         }
         self.refresh_snapshots_locked(&inner);
         Ok(())
@@ -721,10 +904,6 @@ impl Manager {
         if let Err(err) = self.reconcile_once().await {
             error!(error = %err, "initial reconcile failed");
         }
-        {
-            let inner = self.inner.lock().await;
-            flush_checkpoint_locked(&inner);
-        }
 
         let mut wake_rx = self
             .wake_rx
@@ -733,79 +912,97 @@ impl Manager {
             .take()
             .expect("Manager::run may only be called once");
 
-        // Attach systemd signal stream if on systemd backend.
-        let mut dbus_rx = {
+        // Keep the subscription future alive across ticks; no reconnect sleeps
+        // or broker handshakes under the manager mutex.
+        let signals = self.follow_systemd_signals();
+        tokio::pin!(signals);
+        let mut period = self.inner.lock().await.interval.as_duration();
+        let mut ticker = poll_timer(period);
+        while !*shutdown_rx.borrow() {
+            let deadline_wait = {
+                let inner = self.inner.lock().await;
+                let next_period = inner.interval.as_duration();
+                if next_period != period {
+                    period = next_period;
+                    ticker = poll_timer(period);
+                }
+                let now = Utc::now();
+                inner
+                    .workers
+                    .values()
+                    .chain(inner.draining.values())
+                    .filter(|entry| entry.live.running)
+                    .filter_map(|entry| entry.outstanding.as_ref())
+                    .filter(|out| out.reason().is_none())
+                    .filter_map(|out| out.deadline)
+                    // A slow activation or fsync may have already passed the
+                    // deadline. Wake promptly without spinning on backend errors.
+                    .map(|deadline| {
+                        (deadline - now)
+                            .to_std()
+                            .unwrap_or(Duration::from_millis(100))
+                    })
+                    .min()
+            };
+            tokio::select! {
+                _ = &mut signals => unreachable!("signal loop does not terminate"),
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() { break; }
+                    continue;
+                },
+                _ = ticker.tick() => {},
+                Some(()) = wake_rx.recv() => {},
+                _ = async {
+                    match deadline_wait {
+                        Some(delay) => tokio::time::sleep(delay).await,
+                        None => std::future::pending().await,
+                    }
+                } => {},
+            }
+            if let Err(err) = self.reconcile_once().await {
+                error!(error = %err, "reconcile failed");
+            }
+        }
+
+        self.shutdown().await;
+    }
+
+    async fn follow_systemd_signals(&self) {
+        let subscription = {
             let inner = self.inner.lock().await;
             match &inner.backend {
                 BackendRuntime::Systemd {
                     client,
                     unit_template,
                     ..
-                } => match unit_list_pattern(unit_template) {
-                    Ok(pattern) => match client.subscribe(&pattern).await {
-                        Ok(rx) => Some(rx),
-                        Err(err) => {
-                            warn!(error = %err, "systemd subscribe failed; relying on periodic reconcile");
-                            None
-                        }
-                    },
-                    Err(err) => {
-                        error!(error = %err, "invalid systemd unit template pattern");
-                        None
-                    }
-                },
+                } => Some((
+                    client.clone(),
+                    unit_list_pattern(unit_template).expect("validated template"),
+                )),
                 BackendRuntime::Local { .. } => None,
             }
         };
-
-        let tick_duration = {
-            let inner = self.inner.lock().await;
-            inner.interval.as_duration().max(Duration::from_millis(1))
+        let Some((client, pattern)) = subscription else {
+            return std::future::pending().await;
         };
-        let mut ticker = tokio::time::interval(tick_duration);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Consume immediate first tick (we just reconciled).
-        ticker.tick().await;
-
+        let mut delay = Duration::from_secs(1);
         loop {
-            tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
+            match tokio::time::timeout(Duration::from_secs(10), client.subscribe(&pattern)).await {
+                Ok(Ok(mut rx)) => {
+                    // Re-list after attaching, including events lost during downtime.
+                    let _ = self.wake_tx.try_send(());
+                    while rx.recv().await.is_some() {
+                        delay = Duration::from_secs(1);
+                        let _ = self.wake_tx.try_send(());
                     }
+                    warn!(?delay, "systemd subscriber closed; reconnecting");
                 }
-                _ = ticker.tick() => {
-                    if let Err(err) = self.reconcile_once().await {
-                        error!(error = %err, "periodic reconcile failed");
-                    }
-                }
-                Some(()) = wake_rx.recv() => {
-                    if let Err(err) = self.reconcile_once().await {
-                        error!(error = %err, "event-driven reconcile failed");
-                    }
-                }
-                sig = async {
-                    match dbus_rx.as_mut() {
-                        Some(rx) => rx.recv().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    match sig {
-                        Some(()) => {
-                            if let Err(err) = self.reconcile_once().await {
-                                error!(error = %err, "systemd-signal reconcile failed");
-                            }
-                        }
-                        None => {
-                            warn!("systemd D-Bus subscriber closed; continuing with periodic reconcile");
-                            dbus_rx = None;
-                        }
-                    }
-                }
+                Ok(Err(err)) => warn!(%err, ?delay, "systemd subscribe failed; retrying"),
+                Err(_) => warn!(?delay, "systemd subscribe timed out; retrying"),
             }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(30));
         }
-
-        self.shutdown().await;
     }
 
     /// Graceful shutdown: flushes checkpoint and stops active jobs ONLY if `stop_on_exit`
@@ -813,40 +1010,52 @@ impl Manager {
     pub async fn shutdown(&self) {
         let mut inner = self.inner.lock().await;
         info!("shutting down Sisyphus manager");
-        match &inner.backend {
+        inner.running = false;
+        if !matches!(
+            &inner.backend,
             BackendRuntime::Systemd {
-                client,
-                unit_template,
-                stop_on_exit,
+                stop_on_exit: false,
                 ..
-            } => {
-                if *stop_on_exit {
-                    let client = client.clone();
-                    let template = unit_template.clone();
-                    let to_stop: Vec<String> = inner
-                        .workers
-                        .values()
-                        .chain(inner.draining.values())
-                        .filter(|e| e.outstanding.is_some())
-                        .map(|e| e.repo.name.clone())
-                        .collect();
-                    for name in to_stop {
-                        if let Ok(unit) = unit_name(&template, &name)
-                            && let Err(err) = client.stop_unit(&unit).await
-                        {
-                            warn!(worker = %name, unit = %unit, error = %err, "failed stopping unit on shutdown");
-                        }
-                    }
-                } else {
-                    info!("leaving active systemd sync units running across shutdown");
+            }
+        ) {
+            let state = &mut *inner;
+            for entry in state
+                .workers
+                .values_mut()
+                .chain(state.draining.values_mut())
+            {
+                if let Some(out) = &mut entry.outstanding {
+                    out.request_stop(StopReason::Shutdown);
                 }
             }
-            BackendRuntime::Local { runner, .. } => {
+            if let Err(err) = self.stop_requested_locked(&mut inner).await {
+                error!(%err, "failed to stop workers during shutdown");
+            }
+            if let BackendRuntime::Local { runner, .. } = &inner.backend {
                 runner.stop_all();
+                // Keep the runtime alive for group escalation and child reaping.
+                let drain = async {
+                    while active_count_locked(&inner) > 0 {
+                        let BackendRuntime::Local { completion_rx, .. } = &mut inner.backend else {
+                            unreachable!()
+                        };
+                        let Some(comp) = completion_rx.recv().await else {
+                            break;
+                        };
+                        self.apply_local_completion(&mut inner, comp);
+                    }
+                };
+                if tokio::time::timeout(Duration::from_secs(5), drain)
+                    .await
+                    .is_err()
+                {
+                    warn!("timed out waiting for local workers to stop");
+                }
             }
         }
-        flush_checkpoint_locked(&inner);
-        inner.running = false;
+        if let Err(err) = self.flush_checkpoint_locked(&mut inner) {
+            error!(%err, "shutdown checkpoint failed");
+        }
         self.refresh_snapshots_locked(&inner);
     }
 
@@ -884,20 +1093,25 @@ impl Manager {
         let active = active_count_locked(&inner);
         if !force && active >= inner.concurrent_limit {
             // Queue at front so manual trigger runs next when a slot opens.
-            if !inner.pending_queue.iter().any(|q| q == name) {
-                inner.pending_queue.push_front(name.to_owned());
-            }
+            inner.pending_queue.retain(|q| q.worker != name);
+            inner.pending_queue.push_front(PendingLaunch {
+                worker: name.to_owned(),
+                origin: LaunchOrigin::Manual,
+                attempt: 1,
+            });
             self.refresh_snapshots_locked(&inner);
             return Ok(build_worker_detail(&inner, name));
         }
 
         // Remove if already queued.
-        inner.pending_queue.retain(|q| q != name);
+        inner.pending_queue.retain(|q| q.worker != name);
         let now = Utc::now();
         self.launch_worker_locked(&mut inner, name, false, 1, now)
             .await
             .map_err(ControlError::Backend)?;
-        flush_checkpoint_locked(&inner);
+        self.flush_checkpoint_locked(&mut inner)
+            .map_err(ControlError::Backend)?;
+        let _ = self.wake_tx.try_send(());
         self.refresh_snapshots_locked(&inner);
         Ok(build_worker_detail(&inner, name))
     }
@@ -911,51 +1125,45 @@ impl Manager {
             return Err(ControlError::NotFound(name.to_owned()));
         }
 
-        inner.pending_queue.retain(|q| q != name);
+        inner.pending_queue.retain(|q| q.worker != name);
         let has_outstanding = {
             let entry = entry_mut(&mut inner, name).expect("checked existence");
             entry.next_retry_at = None;
             entry.current_attempt = 0;
             if let Some(out) = entry.outstanding.as_mut() {
-                out.stop_requested = true;
+                out.request_stop(StopReason::Operator);
                 true
             } else {
                 false
             }
         };
 
+        let before_stop = build_worker_detail(&inner, name);
+        self.flush_checkpoint_locked(&mut inner)
+            .map_err(ControlError::Backend)?;
         if has_outstanding {
-            flush_checkpoint_locked(&inner);
-            match &inner.backend {
-                BackendRuntime::Systemd {
-                    client,
-                    unit_template,
-                    ..
-                } => {
-                    let unit = unit_name(unit_template, name)
-                        .map_err(|e| ControlError::Backend(e.to_string()))?;
-                    let client = client.clone();
-                    client
-                        .stop_unit(&unit)
-                        .await
-                        .map_err(|e| ControlError::Backend(e.to_string()))?;
-                }
-                BackendRuntime::Local { runner, .. } => {
-                    runner.stop(name);
-                }
-            }
+            self.stop_invocation_locked(&inner, name)
+                .await
+                .map_err(ControlError::Backend)?;
             // Reconcile immediately so stopped state / runlog is observed promptly.
             let dirty = self
                 .reconcile_locked(&mut inner)
                 .await
                 .map_err(ControlError::Backend)?;
             if dirty {
-                flush_checkpoint_locked(&inner);
+                self.flush_checkpoint_locked(&mut inner)
+                    .map_err(ControlError::Backend)?;
             }
         }
 
         self.refresh_snapshots_locked(&inner);
-        Ok(build_worker_detail(&inner, name))
+        Ok(
+            if inner.workers.contains_key(name) || inner.draining.contains_key(name) {
+                build_worker_detail(&inner, name)
+            } else {
+                before_stop
+            },
+        )
     }
 
     pub async fn restart_worker(
@@ -963,19 +1171,40 @@ impl Manager {
         name: &str,
         force: bool,
     ) -> Result<WorkerDetail, ControlError> {
-        let _ = self.stop_worker(name).await?;
+        self.stop_worker(name).await?;
+        // StopUnit only enqueues the stop. Queue the new manual attempt if the
+        // old one is still draining instead of returning AlreadyRunning.
+        let mut inner = self.inner.lock().await;
+        if let Some(out) = inner
+            .workers
+            .get(name)
+            .and_then(|entry| entry.outstanding.as_ref())
+        {
+            if out.reason().is_some() {
+                inner.pending_queue.retain(|q| q.worker != name);
+                inner.pending_queue.push_front(PendingLaunch {
+                    worker: name.to_owned(),
+                    origin: LaunchOrigin::Restart { force },
+                    attempt: 1,
+                });
+                self.refresh_snapshots_locked(&inner);
+            }
+            // If a replacement is already running, never start a third copy.
+            return Ok(build_worker_detail(&inner, name));
+        }
+        drop(inner);
         self.trigger_worker(name, force).await
     }
 
-    /// Reloads configuration from `self.config_path`, re-applying startup [`CliOverrides`]
-    /// so host CLI flags are never clobbered by defaults inside `config.toml`.
+    /// Reloads configuration from `self.config_paths`, re-applying startup [`CliOverrides`]
+    /// so host CLI flags are never clobbered by defaults inside KDL configs.
     pub async fn reload_from_file(&self) -> Result<ReloadSummary, ControlError> {
-        let Some(path) = &self.config_path else {
+        if self.config_paths.is_empty() {
             return Err(ControlError::ReloadFailed(
-                "manager was constructed without a config_path".to_owned(),
+                "manager was constructed without config paths".to_owned(),
             ));
-        };
-        let new_cfg = Config::load_file(path, &self.cli_overrides)
+        }
+        let new_cfg = Config::load_files(&self.config_paths, &self.cli_overrides)
             .map_err(|err| ControlError::ReloadFailed(err.to_string()))?;
         self.reload_config(new_cfg).await
     }
@@ -1000,41 +1229,48 @@ impl Manager {
         let mut updated = 0usize;
 
         for repo in new_cfg.repos {
-            if repo.disabled {
-                continue;
-            }
             match repo.sync.sync_type {
                 SyncType::External => new_external.push(repo),
-                SyncType::ShellScript => {
+                SyncType::Command => {
+                    if !repo.sync.enabled {
+                        continue;
+                    }
                     let name = repo.name.clone();
                     new_order.push(name.clone());
                     if let Some(mut existing) = old_workers.remove(&name) {
-                        existing.repo = repo;
+                        existing.repo = Some(repo);
                         updated += 1;
                         new_workers.insert(name, existing);
                     } else if let Some(mut draining_entry) = inner.draining.remove(&name) {
-                        draining_entry.repo = repo;
+                        draining_entry.repo = Some(repo);
                         updated += 1;
                         new_workers.insert(name, draining_entry);
                     } else {
                         added += 1;
-                        new_workers
-                            .insert(name, RepoEntry::from_config_and_checkpoint(repo, None, now));
+                        new_workers.insert(
+                            name.clone(),
+                            RepoEntry::from_config_and_checkpoint(name, Some(repo), None, now),
+                        );
                     }
                 }
             }
         }
 
         // Move any removed/disabled active repos to draining without interrupting them.
-        for (name, entry) in old_workers {
+        for (name, mut entry) in old_workers {
             if entry.outstanding.is_some() {
                 info!(worker = %name, "draining active removed/disabled worker");
+                entry.repo = None;
                 inner.draining.insert(name, entry);
+            } else {
+                self.metrics.remove_worker(&name);
             }
         }
 
         // Filter pending queue to only keep active configured workers.
-        inner.pending_queue.retain(|q| new_workers.contains_key(q));
+        inner
+            .pending_queue
+            .retain(|q| new_workers.contains_key(&q.worker));
 
         inner.interval = new_cfg.scheduler.poll_interval;
         inner.concurrent_limit = new_cfg.scheduler.concurrent_limit;
@@ -1047,7 +1283,8 @@ impl Manager {
         self.metrics
             .init_workers(inner.worker_order.iter().map(String::as_str));
 
-        flush_checkpoint_locked(&inner);
+        self.flush_checkpoint_locked(&mut inner)
+            .map_err(ControlError::Backend)?;
         self.refresh_snapshots_locked(&inner);
 
         let summary = ReloadSummary {
@@ -1090,63 +1327,143 @@ impl Manager {
         }
 
         for comp in completions {
-            let Some(entry) = entry_mut(inner, &comp.worker) else {
-                continue;
-            };
-
-            entry.stdout = comp.stdout;
-            entry.stderr = comp.stderr;
-            entry.live = LiveRuntimeStats::default();
-
-            let out = entry.outstanding.take().unwrap_or(OutstandingLaunch {
-                invocation_id: Some(comp.invocation_id.clone()),
-                requested_at: comp.start_time,
-                scheduled: false,
-                attempt: 1,
-                stop_requested: false,
-                missing_since: None,
-            });
-            let effective_outcome = if out.stop_requested {
-                Outcome::Canceled
-            } else {
-                comp.outcome
-            };
-
-            self.apply_completion(
-                entry,
-                &out,
-                effective_outcome,
-                Some(comp.exit_status),
-                Some(comp.start_time),
-                comp.finish_time,
-                comp.duration_ns,
-                &comp.invocation_id,
-                now,
-            );
+            self.apply_local_completion(inner, comp);
             dirty = true;
         }
-
-        // Schedule due retries & idle repos.
-        if self.schedule_due_locked(inner, now).await? {
-            dirty = true;
-        }
-
-        // Prune finished draining repos.
-        let before_drain = inner.draining.len();
-        inner.draining.retain(|_, e| e.outstanding.is_some());
-        if inner.draining.len() != before_drain {
-            dirty = true;
-        }
-
+        self.enforce_deadlines_locked(inner).await?;
+        dirty |= self.schedule_due_locked(inner, now).await?;
+        dirty |= self.prune_draining(inner);
         Ok(dirty)
     }
 
-    /// Strict 5-step race-free systemd reconciliation:
+    fn apply_local_completion(&self, inner: &mut ManagerInner, comp: LocalCompletion) {
+        let Some(entry) = entry_mut(inner, &comp.worker) else {
+            return;
+        };
+        if entry
+            .outstanding
+            .as_ref()
+            .and_then(|out| out.invocation_id.as_ref())
+            != Some(&comp.invocation_id)
+        {
+            return;
+        }
+        let out = entry.outstanding.take().expect("matching local invocation");
+        entry.stdout = comp.stdout;
+        entry.stderr = comp.stderr;
+        self.apply_completion(
+            entry,
+            &out,
+            AttemptCompletion {
+                outcome: comp.outcome,
+                exit_code: Some(comp.exit_status),
+                start_time: Some(comp.start_time),
+                finish_time: comp.finish_time,
+                duration_ns: comp.duration_ns,
+                invocation_id: &comp.invocation_id,
+            },
+            Utc::now(),
+        );
+    }
+
+    fn prune_draining(&self, inner: &mut ManagerInner) -> bool {
+        let before = inner.draining.len();
+        inner.draining.retain(|name, entry| {
+            if entry.outstanding.is_some() {
+                return true;
+            }
+            self.metrics.remove_worker(name);
+            false
+        });
+        inner.draining.len() != before
+    }
+
+    async fn enforce_deadlines_locked(&self, inner: &mut ManagerInner) -> Result<(), String> {
+        let now = Utc::now();
+        for entry in inner
+            .workers
+            .values_mut()
+            .chain(inner.draining.values_mut())
+        {
+            if let Some(out) = &mut entry.outstanding
+                && entry.live.running
+                && out.deadline.is_some_and(|d| d <= now)
+                && out.reason().is_none()
+            {
+                warn!(worker = %entry.name, invocation = ?out.invocation_id, "attempt deadline expired");
+                out.request_stop(StopReason::Timeout);
+            }
+        }
+        self.stop_requested_locked(inner).await
+    }
+
+    // Replaying persisted intent also covers crashes between fsync and StopUnit.
+    async fn stop_requested_locked(&self, inner: &mut ManagerInner) -> Result<(), String> {
+        let names: Vec<_> = inner
+            .workers
+            .values()
+            .chain(inner.draining.values())
+            .filter(|entry| {
+                !entry.live.stopping
+                    && entry
+                        .outstanding
+                        .as_ref()
+                        .is_some_and(|out| out.reason().is_some())
+            })
+            .map(|entry| entry.name.clone())
+            .collect();
+        if names.is_empty() {
+            return Ok(());
+        }
+        self.flush_checkpoint_locked(inner)?;
+        for name in names {
+            if let Err(err) = self.stop_invocation_locked(inner, &name).await {
+                warn!(worker = %name, %err, "stop request failed; will retry on reconcile");
+            }
+        }
+        Ok(())
+    }
+
+    async fn stop_invocation_locked(&self, inner: &ManagerInner, name: &str) -> Result<(), String> {
+        match &inner.backend {
+            BackendRuntime::Systemd {
+                client,
+                unit_template,
+                ..
+            } => {
+                let unit = unit_name(unit_template, name).map_err(|e| e.to_string())?;
+                let expected = inner
+                    .workers
+                    .get(name)
+                    .or_else(|| inner.draining.get(name))
+                    .and_then(|entry| entry.outstanding.as_ref())
+                    .and_then(|out| out.invocation_id.as_ref());
+                // StopUnit takes a name, not an invocation id. Recheck immediately
+                // before issuing it, never stop an unknown or replaced invocation.
+                if let Some(state) = client
+                    .get_unit_state(&unit)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    && state.is_running()
+                    && (!state.job_pending || state.active_state == "activating")
+                    && !state.invocation_id.is_empty()
+                    && Some(&state.invocation_id) == expected
+                {
+                    client.stop_unit(&unit).await.map_err(|e| e.to_string())?;
+                }
+            }
+            BackendRuntime::Local { runner, .. } => {
+                runner.stop(name);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reconcile completions before enforcing deadlines or admitting new jobs.
     /// 1. `list_units_by_pattern` FIRST (derive live state, bind InvocationID, adopt external starts)
     /// 2. `runlog::load_pending` SECOND (deduplicate, guard mismatched invocations, record metrics, flush checkpoint then unlink)
     /// 3. Missing-record fallback & grace-period recovery for `Outstanding` absent from live units
-    /// 4. Schedule due retries (front) & due idle repos (back), reserving `Outstanding` before `start_unit`
-    ///    and preventing double-counting on `ExecStartPre` failures
+    /// 4. Persist stop intent for expired attempts, then schedule due retries and idle repos.
     /// 5. Prune finished draining repos
     async fn reconcile_systemd_locked(&self, inner: &mut ManagerInner) -> Result<bool, String> {
         let (client, unit_template, runs_dir, record_missing_grace) = match &inner.backend {
@@ -1207,27 +1524,8 @@ impl Manager {
                     continue;
                 }
 
-                if let Some(out) = entry.outstanding.as_mut() {
-                    entry.live = LiveRuntimeStats {
-                        active_state: unit.active_state.clone(),
-                        sub_state: unit.sub_state.clone(),
-                        stopping: unit.is_stopping(),
-                        start_time: unit.start_time,
-                        memory_current: unit.memory_current,
-                        memory_anon: unit.memory_anon,
-                        memory_peak: unit.memory_peak,
-                        cpu_usage_nsec: unit.cpu_usage_nsec,
-                        io_read_bytes: unit.io_read_bytes,
-                        io_write_bytes: unit.io_write_bytes,
-                        tasks_current: unit.tasks_current,
-                    };
-                    if out.invocation_id.is_none() && !unit.invocation_id.is_empty() {
-                        out.invocation_id = Some(unit.invocation_id.clone());
-                        dirty = true;
-                    }
-                    if out.missing_since.take().is_some() {
-                        dirty = true;
-                    }
+                if entry.outstanding.is_some() {
+                    dirty |= entry.observe_unit(unit);
                 } else if unit.is_stopping() {
                     // Never adopt a unit that is already deactivating (for example, while
                     // ExecStopPost / cgroup teardown finishes). If it writes a RunRecord,
@@ -1240,60 +1538,60 @@ impl Manager {
                     );
                     entry.live = LiveRuntimeStats::default();
                 } else {
-                    entry.live = LiveRuntimeStats {
-                        active_state: unit.active_state.clone(),
-                        sub_state: unit.sub_state.clone(),
-                        stopping: unit.is_stopping(),
-                        start_time: unit.start_time,
-                        memory_current: unit.memory_current,
-                        memory_anon: unit.memory_anon,
-                        memory_peak: unit.memory_peak,
-                        cpu_usage_nsec: unit.cpu_usage_nsec,
-                        io_read_bytes: unit.io_read_bytes,
-                        io_write_bytes: unit.io_write_bytes,
-                        tasks_current: unit.tasks_current,
-                    };
-                    // Adopt external `systemctl start` (scheduled = false -> no auto-retry).
-                    info!(
-                        worker = %name,
-                        unit = %unit.name,
-                        invocation_id = %unit.invocation_id,
-                        "adopted externally started systemd sync unit"
-                    );
-                    let started_at = unit.start_time.unwrap_or(now);
-                    entry.outstanding = Some(OutstandingLaunch {
-                        invocation_id: if unit.invocation_id.is_empty() {
-                            None
-                        } else {
-                            Some(unit.invocation_id.clone())
-                        },
-                        requested_at: started_at,
-                        scheduled: false,
-                        attempt: 1,
-                        stop_requested: false,
-                        missing_since: None,
-                    });
-                    entry.next_retry_at = None;
+                    entry.adopt(unit, now);
                     dirty = true;
                 }
             } else {
                 entry.live = LiveRuntimeStats::default();
             }
         }
-        // Any active or adopted unit should be removed from pending_queue.
-        inner.pending_queue.retain(|name| {
-            inner
-                .workers
-                .get(name)
-                .is_none_or(|e| e.outstanding.is_none())
+        // An external start supersedes a queued launch. A restart is the one
+        // exception: it waits for the stopped invocation's completion.
+        inner.pending_queue.retain(|queued| {
+            inner.workers.get(&queued.worker).is_some_and(|entry| {
+                entry.outstanding.as_ref().is_none_or(|out| {
+                    matches!(queued.origin, LaunchOrigin::Restart { .. }) && out.reason().is_some()
+                })
+            })
         });
 
         // --- STEP 2: runlog::load_pending SECOND ---
-        let pending = load_pending(&runs_dir).map_err(|e| e.to_string())?;
-        for item in pending {
-            if self.process_pending_record(inner, &live_units, item, now) {
-                dirty = true;
+        let mut pending = load_pending(&runs_dir).map_err(|e| e.to_string())?;
+        // A live *different* invocation proves the previous one has ended.
+        // Prefer its real record (even if a newer one sorted ahead of it).
+        // Otherwise account for the missing exit now, not after the replacement
+        // disappears. Never transfer a deadline or stop intent between IDs.
+        for (name, unit) in &live_units {
+            let Some(entry) = entry_mut(inner, name) else {
+                continue;
+            };
+            let Some(previous) = entry
+                .outstanding
+                .as_ref()
+                .and_then(|out| out.invocation_id.as_ref())
+            else {
+                continue;
+            };
+            if unit.invocation_id.is_empty()
+                || *previous == unit.invocation_id
+                || entry.consumed_invocations.contains(&unit.invocation_id)
+            {
+                continue;
             }
+            if let Some(index) = pending
+                .iter()
+                .position(|p| p.record.worker == *name && p.record.invocation_id == *previous)
+            {
+                self.process_pending_record(inner, &live_units, pending.remove(index), now)?;
+            } else {
+                warn!(worker = %name, invocation = %previous, "unit replaced without a completion record");
+                self.recover_missing_attempt(entry, None, now);
+                entry.adopt(unit, now);
+            }
+            dirty = true;
+        }
+        for item in pending {
+            dirty |= self.process_pending_record(inner, &live_units, item, now)?;
         }
 
         // --- STEP 3: Missing-record fallback & recovery for Outstanding absent from live units ---
@@ -1301,7 +1599,7 @@ impl Manager {
             .workers
             .iter()
             .chain(inner.draining.iter())
-            .filter(|(name, e)| e.outstanding.is_some() && !live_units.contains_key(*name))
+            .filter(|(_, e)| e.outstanding.is_some() && !e.live.running && !e.live.stopping)
             .map(|(name, _)| name.clone())
             .collect();
 
@@ -1317,215 +1615,96 @@ impl Manager {
                 }
             };
 
-            if let Some(ref st) = probed
-                && st.is_live()
-            {
-                if let Some(entry) = entry_mut(inner, &name) {
-                    entry.live = LiveRuntimeStats {
-                        active_state: st.active_state.clone(),
-                        sub_state: st.sub_state.clone(),
-                        stopping: st.is_stopping(),
-                        start_time: st.start_time,
-                        memory_current: st.memory_current,
-                        memory_anon: st.memory_anon,
-                        memory_peak: st.memory_peak,
-                        cpu_usage_nsec: st.cpu_usage_nsec,
-                        io_read_bytes: st.io_read_bytes,
-                        io_write_bytes: st.io_write_bytes,
-                        tasks_current: st.tasks_current,
-                    };
-                    if let Some(out) = entry.outstanding.as_mut() {
-                        if out.invocation_id.is_none() && !st.invocation_id.is_empty() {
-                            out.invocation_id = Some(st.invocation_id.clone());
-                            dirty = true;
-                        }
-                        if out.missing_since.take().is_some() {
-                            dirty = true;
-                        }
+            let entry = entry_mut(inner, &name).expect("candidate exists");
+            if let Some(st) = &probed {
+                if st.is_live() && !entry.consumed_invocations.contains(&st.invocation_id) {
+                    // A start between the list and this probe can be a replacement.
+                    // Re-list before resolving the old attempt, just as above.
+                    dirty |= entry.observe_unit(st);
+                    if !entry.live.running && !entry.live.stopping && !st.invocation_id.is_empty() {
+                        let _ = self.wake_tx.try_send(());
                     }
+                    continue;
                 }
-                continue;
+                // A newly enqueued start can spend longer than record_missing_grace
+                // waiting for dependencies, while the unit still looks inactive.
+                if st.job_pending {
+                    let out = entry.outstanding.as_mut().expect("candidate outstanding");
+                    dirty |= out.missing_since.take().is_some();
+                    continue;
+                }
             }
 
-            // Check whether probed unit is a still-loaded terminal unit for this launch.
-            let terminal_match = {
-                let entry = inner
-                    .workers
-                    .get(&name)
-                    .or_else(|| inner.draining.get(&name))
-                    .expect("candidate exists");
-                let out = entry.outstanding.as_ref().expect("candidate outstanding");
-                probed.as_ref().filter(|st| {
-                    st.is_terminal()
-                        && !st.invocation_id.is_empty()
-                        && !entry.consumed_invocations.contains(&st.invocation_id)
-                        && match &out.invocation_id {
-                            Some(expected_inv) => expected_inv == &st.invocation_id,
-                            None => st
-                                .exit_time
-                                .map(|t| {
-                                    t + ChronoDuration::seconds(CLOCK_SKEW_TOLERANCE_SECS)
-                                        >= out.requested_at
-                                })
-                                .unwrap_or(true),
-                        }
-                })
-            };
-
-            if let Some(st) = terminal_match {
-                // One final runlog re-check in case ExecStopPost just finished writing.
-                if let Ok(rechecked) = load_pending(&runs_dir) {
-                    let mut resolved = false;
-                    for item in rechecked {
-                        if item.record.worker == name {
-                            if self.process_pending_record(inner, &live_units, item, now) {
-                                dirty = true;
-                            }
-                            let still_out = inner
-                                .workers
-                                .get(&name)
-                                .or_else(|| inner.draining.get(&name))
-                                .is_some_and(|e| e.outstanding.is_some());
-                            if !still_out {
-                                resolved = true;
-                                break;
-                            }
-                        }
+            let out = entry.outstanding.as_mut().expect("candidate outstanding");
+            let terminal = probed.as_ref().filter(|st| {
+                st.is_terminal()
+                    && !st.invocation_id.is_empty()
+                    && !entry.consumed_invocations.contains(&st.invocation_id)
+                    && match &out.invocation_id {
+                        Some(id) => id == &st.invocation_id,
+                        None => st.exit_time.is_some_and(|t| t >= out.requested_at),
                     }
-                    if resolved {
-                        continue;
-                    }
-                }
-
-                // Synthesize completion from still-loaded terminal unit.
-                warn!(
-                    worker = %name,
-                    unit = %st.name,
-                    invocation_id = %st.invocation_id,
-                    result = %st.result,
-                    exit_status = st.exec_main_status,
-                    "runlog record missing; recovering from still-loaded terminal systemd unit"
-                );
-                self.metrics.inc_record_missing(&name);
-
-                let entry = entry_mut(inner, &name).expect("candidate exists");
-                let out = entry.outstanding.take().expect("candidate outstanding");
-                let outcome = classify_outcome(
-                    &st.result,
-                    &st.exec_main_code,
-                    st.exec_main_status,
-                    out.stop_requested,
-                );
-                let finish_time = st.exit_time.unwrap_or(now);
-                let start_time = st.start_time.or(Some(out.requested_at));
-                let duration_ns = start_time
-                    .and_then(|s| (finish_time - s).num_nanoseconds())
-                    .and_then(|ns| u64::try_from(ns).ok())
-                    .unwrap_or(0);
-
-                self.apply_completion(
-                    entry,
-                    &out,
-                    outcome,
-                    Some(st.exec_main_status),
-                    start_time,
-                    finish_time,
-                    duration_ns,
-                    &st.invocation_id,
-                    now,
-                );
-                flush_checkpoint_locked(inner);
-                dirty = false;
-                continue;
-            }
-
-            // Unit is unloaded (or shows an old invocation): wait until record_missing_grace expires.
-            let grace_expired = {
-                let entry = entry_mut(inner, &name).expect("candidate exists");
-                let out = entry.outstanding.as_mut().expect("candidate outstanding");
+            });
+            if terminal.is_none() {
+                dirty |= out.missing_since.is_none();
                 let since = *out.missing_since.get_or_insert(now);
-                if (now - since) >= record_missing_grace {
-                    true
-                } else {
-                    dirty = true;
-                    false
+                if now - since < record_missing_grace {
+                    continue;
                 }
-            };
-
-            if grace_expired {
-                // One final runlog re-check before declaring the record missing.
-                if let Ok(rechecked) = load_pending(&runs_dir) {
-                    let mut resolved = false;
-                    for item in rechecked {
-                        if item.record.worker == name {
-                            if self.process_pending_record(inner, &live_units, item, now) {
-                                dirty = true;
-                            }
-                            let still_out = inner
-                                .workers
-                                .get(&name)
-                                .or_else(|| inner.draining.get(&name))
-                                .is_some_and(|e| e.outstanding.is_some());
-                            if !still_out {
-                                resolved = true;
-                                break;
-                            }
-                        }
-                    }
-                    if resolved {
-                        continue;
-                    }
-                }
-
-                warn!(
-                    worker = %name,
-                    grace_secs = record_missing_grace.num_seconds(),
-                    "runlog record missing past grace period; releasing slot with unknown outcome"
-                );
-                self.metrics.inc_record_missing(&name);
-
-                let entry = entry_mut(inner, &name).expect("candidate exists");
-                let out = entry.outstanding.take().expect("candidate outstanding");
-                let outcome = if out.stop_requested {
-                    Outcome::Canceled
-                } else {
-                    Outcome::Unknown
-                };
-                let duration_ns = (now - out.requested_at)
-                    .num_nanoseconds()
-                    .and_then(|ns| u64::try_from(ns).ok())
-                    .unwrap_or(0);
-                let inv_id = out.invocation_id.clone().unwrap_or_default();
-
-                self.apply_completion(
-                    entry,
-                    &out,
-                    outcome,
-                    None,
-                    Some(out.requested_at),
-                    now,
-                    duration_ns,
-                    &inv_id,
-                    now,
-                );
-                flush_checkpoint_locked(inner);
-                dirty = false;
             }
+
+            // ExecStopPost may have finished writing during the probe. Never
+            // synthesize an outcome if the final read failed or found the exit.
+            for item in load_pending(&runs_dir).map_err(|e| e.to_string())? {
+                if item.record.worker == name {
+                    dirty |= self.process_pending_record(inner, &live_units, item, now)?;
+                }
+            }
+            let entry = entry_mut(inner, &name).expect("candidate exists");
+            if entry.outstanding.is_none() || entry.live.running || entry.live.stopping {
+                continue;
+            }
+            warn!(worker = %name, terminal = terminal.is_some(), "recovering missing runlog record");
+            self.recover_missing_attempt(entry, terminal, now);
+            self.flush_checkpoint_locked(inner)?;
+            dirty = false;
         }
 
-        // --- STEP 4: Schedule due retries & idle repos ---
-        if self.schedule_due_locked(inner, now).await? {
-            dirty = true;
-        }
-
-        // --- STEP 5: Drain removed/disabled repos ---
-        let before_drain = inner.draining.len();
-        inner.draining.retain(|_, e| e.outstanding.is_some());
-        if inner.draining.len() != before_drain {
-            dirty = true;
-        }
-
+        self.enforce_deadlines_locked(inner).await?;
+        dirty |= self.schedule_due_locked(inner, Utc::now()).await?;
+        dirty |= self.prune_draining(inner);
         Ok(dirty)
+    }
+
+    fn recover_missing_attempt(
+        &self,
+        entry: &mut RepoEntry,
+        terminal: Option<&UnitState>,
+        now: DateTime<Utc>,
+    ) {
+        self.metrics.inc_record_missing(&entry.name);
+        let out = entry.outstanding.take().expect("missing attempt");
+        let start = terminal
+            .and_then(|st| st.start_time)
+            .unwrap_or(out.requested_at);
+        let finish = terminal.and_then(|st| st.exit_time).unwrap_or(now);
+        let completion = AttemptCompletion {
+            outcome: terminal.map_or(Outcome::Unknown, |st| {
+                classify_outcome(&st.result, &st.exec_main_code, st.exec_main_status, false)
+            }),
+            exit_code: terminal.map(|st| st.exec_main_status),
+            start_time: Some(start),
+            finish_time: finish,
+            duration_ns: (finish - start)
+                .num_nanoseconds()
+                .and_then(|ns| u64::try_from(ns).ok())
+                .unwrap_or(0),
+            invocation_id: terminal
+                .map(|st| st.invocation_id.as_str())
+                .or(out.invocation_id.as_deref())
+                .unwrap_or_default(),
+        };
+        self.apply_completion(entry, &out, completion, now);
     }
 
     /// Processes a single pending durable `RunRecord`, returning `true` if state changed.
@@ -1537,25 +1716,31 @@ impl Manager {
         live_units: &HashMap<String, UnitState>,
         item: PendingRecord,
         now: DateTime<Utc>,
-    ) -> bool {
+    ) -> Result<bool, String> {
         let PendingRecord { path, record } = item;
         let worker = record.worker.clone();
 
         let exists = inner.workers.contains_key(&worker) || inner.draining.contains_key(&worker);
         if !exists {
             warn!(worker = %worker, path = ?path, "discarding runlog record for unknown worker");
-            let _ = remove_record(&path);
-            return false;
+            self.ack_record(inner, &path)?;
+            return Ok(false);
         }
 
+        // ExecStopPost may lack INVOCATION_ID when the bus is down. The
+        // durable filename is still stable for replay of that same record.
+        let consumption_id = if record.invocation_id.is_empty() {
+            format!("file:{}", path.display())
+        } else {
+            record.invocation_id.clone()
+        };
         let already_consumed = {
             let entry = inner
                 .workers
                 .get(&worker)
                 .or_else(|| inner.draining.get(&worker))
                 .expect("checked existence");
-            !record.invocation_id.is_empty()
-                && entry.consumed_invocations.contains(&record.invocation_id)
+            entry.consumed_invocations.contains(&consumption_id)
         };
         if already_consumed {
             debug!(
@@ -1563,8 +1748,9 @@ impl Manager {
                 invocation_id = %record.invocation_id,
                 "skipping already-consumed runlog record"
             );
-            let _ = remove_record(&path);
-            return false;
+            // The earlier in-memory update may have failed to reach disk.
+            self.ack_record(inner, &path)?;
+            return Ok(false);
         }
 
         // Determine whether this record resolves the current `OutstandingLaunch`, is a stale
@@ -1608,89 +1794,75 @@ impl Manager {
                     "ignoring stale runlog record that does not match current OutstandingLaunch"
                 );
                 let entry = entry_mut(inner, &worker).expect("checked existence");
-                push_consumed_invocation(&mut entry.consumed_invocations, &record.invocation_id);
-                flush_checkpoint_locked(inner);
-                let _ = remove_record(&path);
-                true
+                push_consumed_invocation(&mut entry.consumed_invocations, &consumption_id);
             }
             RecordMatch::Current => {
                 let entry = entry_mut(inner, &worker).expect("checked existence");
                 let out = entry.outstanding.take().expect("matched outstanding");
                 entry.live = LiveRuntimeStats::default();
-                let outcome = classify_outcome(
-                    &record.service_result,
-                    &record.exit_code,
-                    record.exit_status,
-                    out.stop_requested || record.outcome == Outcome::Canceled,
-                );
-                self.apply_completion(
-                    entry,
-                    &out,
-                    outcome,
-                    Some(record.exit_status),
-                    record.start_time.or(Some(out.requested_at)),
-                    record.finish_time,
-                    record.duration_ns,
-                    &record.invocation_id,
-                    now,
-                );
-                flush_checkpoint_locked(inner);
-                let _ = remove_record(&path);
-                true
+                let mut completion = AttemptCompletion::from_record(&record, &consumption_id);
+                completion.start_time = record.start_time.or(Some(out.requested_at));
+                self.apply_completion(entry, &out, completion, now);
+                // A deployment or external restart can replace the unit before
+                // the old completion is consumed. Keep its slot, not its old
+                // timeout/stop intent, and checkpoint both changes together.
+                if let Some(unit) = live_units.get(&worker)
+                    && unit.is_live()
+                    && !unit.invocation_id.is_empty()
+                    && !entry.consumed_invocations.contains(&unit.invocation_id)
+                {
+                    entry.adopt(unit, now);
+                }
             }
             RecordMatch::Untracked => {
                 // Finished while sisyphus.service was down (or untracked external run).
-                let implicit_out = OutstandingLaunch {
-                    invocation_id: if record.invocation_id.is_empty() {
-                        None
-                    } else {
-                        Some(record.invocation_id.clone())
-                    },
-                    requested_at: record.start_time.unwrap_or(record.finish_time),
-                    scheduled: false,
-                    attempt: 1,
-                    stop_requested: false,
-                    missing_since: None,
-                };
-                let outcome = classify_outcome(
-                    &record.service_result,
-                    &record.exit_code,
-                    record.exit_status,
-                    record.outcome == Outcome::Canceled,
+                let implicit_out = OutstandingLaunch::new(
+                    record.start_time.unwrap_or(record.finish_time),
+                    false,
+                    1,
+                    None,
                 );
                 let entry = entry_mut(inner, &worker).expect("checked existence");
                 self.apply_completion(
                     entry,
                     &implicit_out,
-                    outcome,
-                    Some(record.exit_status),
-                    record.start_time,
-                    record.finish_time,
-                    record.duration_ns,
-                    &record.invocation_id,
+                    AttemptCompletion::from_record(&record, &consumption_id),
                     now,
                 );
-                flush_checkpoint_locked(inner);
-                let _ = remove_record(&path);
-                true
             }
         }
+        self.ack_record(inner, &path)?;
+        Ok(true)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn ack_record(&self, inner: &mut ManagerInner, path: &std::path::Path) -> Result<(), String> {
+        self.flush_checkpoint_locked(inner)?;
+        // A failed unlink is cleanup debt, not a failed commit. Retain the
+        // file for the deduplication path on the next pass; unrelated workers
+        // must still get their deadlines and scheduling decisions this pass.
+        if let Err(err) = remove_record(path) {
+            warn!(%err, "cannot unlink checkpointed runlog; will retry");
+        }
+        Ok(())
+    }
+
     fn apply_completion(
         &self,
         entry: &mut RepoEntry,
         out: &OutstandingLaunch,
-        outcome: Outcome,
-        exit_code: Option<i32>,
-        start_time: Option<DateTime<Utc>>,
-        finish_time: DateTime<Utc>,
-        duration_ns: u64,
-        invocation_id: &str,
+        completion: AttemptCompletion<'_>,
         now: DateTime<Utc>,
     ) {
-        let worker_name = entry.repo.name.clone();
+        let AttemptCompletion {
+            outcome,
+            exit_code,
+            start_time,
+            finish_time,
+            duration_ns,
+            invocation_id,
+        } = completion;
+        let outcome = out.outcome(outcome, finish_time);
+        let worker_name = entry.name.clone();
         let attempt_duration_secs = duration_ns as f64 / 1e9;
 
         // Per-attempt metrics always update once per resolved attempt (never touching success_sync/fail_sync).
@@ -1784,11 +1956,31 @@ impl Manager {
         inner: &mut ManagerInner,
         now: DateTime<Utc>,
     ) -> Result<bool, String> {
-        if !inner.running {
-            return Ok(false);
-        }
-
         let mut dirty = false;
+        // Explicit restarts follow trigger_worker semantics, including --force.
+        // Do not block an unrelated queue entry on a still-stopping unit.
+        let ready: Vec<_> = inner
+            .pending_queue
+            .iter()
+            .filter_map(|q| match q.origin {
+                LaunchOrigin::Restart { force }
+                    if inner.workers.get(&q.worker)?.outstanding.is_none() =>
+                {
+                    Some((q.worker.clone(), force))
+                }
+                _ => None,
+            })
+            .collect();
+        for (name, force) in ready {
+            if force || active_count_locked(inner) < inner.concurrent_limit {
+                self.launch_worker_locked(inner, &name, false, 1, now)
+                    .await?;
+                dirty = true;
+            }
+        }
+        if !inner.running {
+            return Ok(dirty);
+        }
         let mut due_retries = Vec::new();
         let mut due_idle = Vec::new();
 
@@ -1799,15 +1991,23 @@ impl Manager {
             if entry.outstanding.is_some() {
                 continue;
             }
-            if inner.pending_queue.iter().any(|q| q == name) {
+            if inner.pending_queue.iter().any(|q| &q.worker == name) {
                 continue;
             }
             if let Some(retry_at) = entry.next_retry_at {
                 if now >= retry_at {
-                    due_retries.push(name.clone());
+                    due_retries.push(PendingLaunch {
+                        worker: name.clone(),
+                        origin: LaunchOrigin::Scheduled,
+                        attempt: entry.current_attempt.saturating_add(1),
+                    });
                 }
             } else if entry.is_due(now) {
-                due_idle.push(name.clone());
+                due_idle.push(PendingLaunch {
+                    worker: name.clone(),
+                    origin: LaunchOrigin::Scheduled,
+                    attempt: 1,
+                });
             }
         }
 
@@ -1822,24 +2022,22 @@ impl Manager {
         }
 
         while active_count_locked(inner) < inner.concurrent_limit {
-            let Some(next_name) = inner.pending_queue.pop_front() else {
+            let Some(queued) = inner
+                .pending_queue
+                .iter()
+                .find(|q| !matches!(q.origin, LaunchOrigin::Restart { .. }))
+            else {
                 break;
             };
-            let Some(entry) = inner.workers.get(&next_name) else {
-                continue;
-            };
-            if entry.outstanding.is_some() {
-                continue;
-            }
-
-            let attempt = if entry.next_retry_at.is_some() || entry.current_attempt > 0 {
-                entry.current_attempt.saturating_add(1)
-            } else {
-                1
-            };
-
-            self.launch_worker_locked(inner, &next_name, true, attempt, now)
-                .await?;
+            let name = queued.worker.clone();
+            self.launch_worker_locked(
+                inner,
+                &name,
+                queued.origin == LaunchOrigin::Scheduled,
+                queued.attempt,
+                now,
+            )
+            .await?;
             dirty = true;
         }
 
@@ -1856,28 +2054,30 @@ impl Manager {
     ) -> Result<(), String> {
         // Reserve `OutstandingLaunch` BEFORE calling backend start so concurrent ticks or
         // crashes can never double-launch or leak slots.
-        let repo_clone = {
+        let previous = {
             let entry = inner
                 .workers
                 .get_mut(name)
                 .ok_or_else(|| format!("worker {name:?} missing"))?;
+            let previous = entry.clone();
             if attempt == 1 {
                 entry.last_invoke_time = now;
                 entry.cycle_start_time = Some(now);
             }
             entry.next_retry_at = None;
             entry.current_attempt = attempt;
-            entry.outstanding = Some(OutstandingLaunch {
-                invocation_id: None,
-                requested_at: now,
-                scheduled,
-                attempt,
-                stop_requested: false,
-                missing_since: None,
-            });
-            entry.repo.clone()
+            let timeout = entry.repo.as_ref().and_then(|r| r.sync.timeout);
+            entry.outstanding = Some(OutstandingLaunch::new(now, scheduled, attempt, timeout));
+            previous
         };
-        flush_checkpoint_locked(inner);
+        if let Err(err) = self.flush_checkpoint_locked(inner) {
+            // No launch happened. Undo the in-memory reservation too.
+            inner.workers.insert(name.to_owned(), previous);
+            return Err(err);
+        }
+        // Only dequeue after durable reservation, not on a failed write or
+        // a later RPC error where systemd may already have started the job.
+        inner.pending_queue.retain(|q| q.worker != name);
 
         match &inner.backend {
             BackendRuntime::Systemd {
@@ -1902,26 +2102,7 @@ impl Manager {
                         if let Ok(Some(st)) = client.get_unit_state(&unit).await
                             && let Some(entry) = inner.workers.get_mut(name)
                         {
-                            if let Some(out) = entry.outstanding.as_mut()
-                                && !st.invocation_id.is_empty()
-                            {
-                                out.invocation_id = Some(st.invocation_id.clone());
-                            }
-                            if st.is_live() {
-                                entry.live = LiveRuntimeStats {
-                                    active_state: st.active_state,
-                                    sub_state: st.sub_state,
-                                    stopping: false,
-                                    start_time: st.start_time,
-                                    memory_current: st.memory_current,
-                                    memory_anon: st.memory_anon,
-                                    memory_peak: st.memory_peak,
-                                    cpu_usage_nsec: st.cpu_usage_nsec,
-                                    io_read_bytes: st.io_read_bytes,
-                                    io_write_bytes: st.io_write_bytes,
-                                    tasks_current: st.tasks_current,
-                                };
-                            }
+                            entry.observe_unit(&st);
                         }
                         Ok(())
                     }
@@ -1932,22 +2113,28 @@ impl Manager {
                             error = %start_err,
                             "systemd start_unit returned error; inspecting live state & runlog to prevent leaked slots or double-counting"
                         );
-                        let probed = client.get_unit_state(&unit).await.ok().flatten();
+                        // If the broker vanished after StartUnit we cannot know
+                        // whether the launch succeeded. Keep its reservation until
+                        // the replacement connection can reconcile the unit.
+                        let probed = client
+                            .get_unit_state(&unit)
+                            .await
+                            .map_err(|err| err.to_string())?;
 
-                        // Case 1: Unit is actually live despite start_unit error -> keep Outstanding.
-                        if let Some(ref st) = probed
+                        // A timeout may mean only the reply was lost. Keep the
+                        // durable reservation until a record or probe settles it.
+                        if let Some(st) = &probed
                             && st.is_live()
+                            && let Some(entry) = inner.workers.get_mut(name)
                         {
-                            if let Some(entry) = inner.workers.get_mut(name) {
-                                if let Some(out) = entry.outstanding.as_mut()
-                                    && !st.invocation_id.is_empty()
-                                {
-                                    out.invocation_id = Some(st.invocation_id.clone());
-                                }
-                                entry.live.active_state = st.active_state.clone();
-                                entry.live.sub_state = st.sub_state.clone();
-                                entry.live.start_time = st.start_time;
+                            entry.observe_unit(st);
+                            if entry.live.running || entry.live.stopping {
+                                return Ok(());
                             }
+                        }
+                        if matches!(start_err, SystemdError::Timeout { .. })
+                            || probed.as_ref().is_some_and(|st| st.job_pending)
+                        {
                             return Ok(());
                         }
 
@@ -1972,7 +2159,7 @@ impl Manager {
                                 };
                                 if inv_matches {
                                     let empty_live = HashMap::new();
-                                    self.process_pending_record(inner, &empty_live, item, now);
+                                    self.process_pending_record(inner, &empty_live, item, now)?;
                                     return Ok(());
                                 }
                             }
@@ -1992,12 +2179,7 @@ impl Manager {
                             self.apply_completion(
                                 entry,
                                 &out,
-                                Outcome::Fail,
-                                exit_code,
-                                Some(now),
-                                Utc::now(),
-                                0,
-                                &inv,
+                                AttemptCompletion::failed_start(now, exit_code, &inv),
                                 Utc::now(),
                             );
                         }
@@ -2005,38 +2187,35 @@ impl Manager {
                     }
                 }
             }
-            BackendRuntime::Local { runner, .. } => match runner.spawn(repo_clone) {
-                Ok(inv_id) => {
-                    if let Some(entry) = inner.workers.get_mut(name) {
-                        if let Some(out) = entry.outstanding.as_mut() {
-                            out.invocation_id = Some(inv_id);
+            BackendRuntime::Local { runner, .. } => {
+                match runner.spawn(previous.repo.expect("configured worker")) {
+                    Ok((inv_id, started)) => {
+                        if let Some(entry) = inner.workers.get_mut(name) {
+                            if let Some(out) = entry.outstanding.as_mut() {
+                                out.invocation_id = Some(inv_id);
+                                out.observe_start(Some(started));
+                            }
+                            entry.live.running = true;
+                            entry.live.start_time = Some(started);
                         }
-                        entry.live.active_state = "active".to_owned();
-                        entry.live.sub_state = "running".to_owned();
-                        entry.live.start_time = Some(now);
+                        Ok(())
                     }
-                    Ok(())
-                }
-                Err(err) => {
-                    warn!(worker = %name, error = %err, "failed to spawn local worker");
-                    if let Some(entry) = inner.workers.get_mut(name)
-                        && let Some(out) = entry.outstanding.take()
-                    {
-                        self.apply_completion(
-                            entry,
-                            &out,
-                            Outcome::Fail,
-                            Some(-1),
-                            Some(now),
-                            Utc::now(),
-                            0,
-                            "",
-                            Utc::now(),
-                        );
+                    Err(err) => {
+                        warn!(worker = %name, error = %err, "failed to spawn local worker");
+                        if let Some(entry) = inner.workers.get_mut(name)
+                            && let Some(out) = entry.outstanding.take()
+                        {
+                            self.apply_completion(
+                                entry,
+                                &out,
+                                AttemptCompletion::failed_start(now, Some(-1), ""),
+                                Utc::now(),
+                            );
+                        }
+                        Ok(())
                     }
-                    Ok(())
                 }
-            },
+            }
         }
     }
 
@@ -2053,7 +2232,7 @@ impl Manager {
                 continue;
             };
             let is_running = entry.outstanding.is_some();
-            let is_queued = inner.pending_queue.iter().any(|q| q == name);
+            let is_queued = inner.pending_queue.iter().any(|q| &q.worker == name);
             let is_retrying = entry.next_retry_at.is_some();
 
             if is_running {
@@ -2065,7 +2244,7 @@ impl Manager {
 
             let detail = build_worker_detail(inner, name);
 
-            if !entry.repo.hidden {
+            if !entry.repo.as_ref().expect("configured worker").hidden {
                 summary_workers.insert(
                     name.clone(),
                     WorkerStatusSimple {
@@ -2178,7 +2357,16 @@ impl Manager {
                 interval_secs: inner.interval.as_secs(),
                 concurrent_limit: inner.concurrent_limit,
                 config_reload_timestamp: inner.config_reload_timestamp,
-                pending_queue: inner.pending_queue.iter().cloned().collect(),
+                pending_queue: inner
+                    .pending_queue
+                    .iter()
+                    .map(|q| q.worker.clone())
+                    .collect(),
+                draining: inner
+                    .draining
+                    .values()
+                    .filter(|e| e.outstanding.is_some())
+                    .count(),
                 summary_workers,
                 external_visible,
                 details,
@@ -2210,17 +2398,29 @@ fn active_count_locked(inner: &ManagerInner) -> usize {
         .count()
 }
 
-fn flush_checkpoint_locked(inner: &ManagerInner) {
-    let Some(path) = &inner.checkpoint_path else {
-        return;
-    };
-    let mut ckpt = Checkpoint::default();
-    for entry in inner.workers.values().chain(inner.draining.values()) {
-        ckpt.worker_info
-            .insert(entry.repo.name.clone(), entry.to_checkpoint());
-    }
-    if let Err(err) = save_checkpoint(path, &ckpt) {
-        error!(path = ?path, error = %err, "failed to save checkpoint");
+fn poll_timer(period: Duration) -> tokio::time::Interval {
+    let period = period.max(Duration::from_millis(1));
+    let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    timer
+}
+
+impl Manager {
+    fn flush_checkpoint_locked(&self, inner: &mut ManagerInner) -> Result<(), String> {
+        let Some(path) = &inner.checkpoint_path else {
+            return Ok(());
+        };
+        let mut ckpt = Checkpoint::default();
+        for entry in inner.workers.values().chain(inner.draining.values()) {
+            ckpt.worker_info
+                .insert(entry.name.clone(), entry.to_checkpoint());
+        }
+        let result = save_checkpoint(path, &ckpt);
+        inner.checkpoint_pending = result.is_err();
+        result.map_err(|err| {
+            self.metrics.checkpoint_failed();
+            format!("failed to save checkpoint: {err}")
+        })
     }
 }
 
@@ -2235,9 +2435,12 @@ fn build_worker_detail(inner: &ManagerInner, name: &str) -> WorkerDetail {
         BackendRuntime::Local { .. } => None,
     };
     let running = entry.outstanding.is_some() && !entry.live.stopping;
-    let stopping =
-        entry.live.stopping || entry.outstanding.as_ref().is_some_and(|o| o.stop_requested);
-    let queued = inner.pending_queue.iter().any(|q| q == name);
+    let stopping = entry.live.stopping
+        || entry
+            .outstanding
+            .as_ref()
+            .is_some_and(|o| o.reason().is_some());
+    let queued = inner.pending_queue.iter().any(|q| q.worker == name);
     let retrying = entry.next_retry_at.is_some();
 
     let state = if stopping {
@@ -2253,8 +2456,8 @@ fn build_worker_detail(inner: &ManagerInner, name: &str) -> WorkerDetail {
     };
 
     WorkerDetail {
-        name: entry.repo.name.clone(),
-        sync_type: entry.repo.sync.sync_type,
+        name: entry.name.clone(),
+        sync_type: SyncType::Command,
         unit_name: unit,
         state: state.to_owned(),
         running,

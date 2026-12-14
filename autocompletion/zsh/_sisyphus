@@ -1,70 +1,713 @@
 #compdef sisyphus
 
+autoload -U is-at-least
+
 _sisyphus() {
-    local -a commands
-    commands=(
-        'serve:Run the Sisyphus scheduling daemon, HTTP API, and Prometheus exporter'
-        'exec:Resolve a repository from TOML config and exec its sync script in place'
-        'record:Write a durable completion record for a systemd sync job'
-        'ctl:Inspect and control a running Sisyphus daemon over its admin Unix socket'
-    )
+    typeset -A opt_args
+    typeset -a _arguments_options
+    local ret=1
 
-    _arguments -C \
-        '(-v -V --version)'{-v,-V,--version}'[Print version information]' \
-        '(-c --conf --config)'{-c,--conf,--config}'[Path to canonical TOML config]:config file:_files -g "*.toml"' \
-        '1: :->command' \
-        '*::arg:->args'
+    if is-at-least 5.2; then
+        _arguments_options=(-s -S -C)
+    else
+        _arguments_options=(-s -C)
+    fi
 
-    case "$state" in
-        command)
-            _describe -t commands 'sisyphus command' commands
-            ;;
-        args)
-            case "$words[1]" in
-                ctl)
-                    local -a ctl_commands
-                    ctl_commands=(
-                        'status:Show manager overview or a specific worker status'
-                        'start:Trigger an immediate sync for a worker'
-                        'stop:Stop an active, queued, or retrying worker'
-                        'restart:Stop and re-trigger a worker'
-                        'reload:Reload configuration from disk'
-                        'pause:Pause scheduling of new sync jobs'
-                        'resume:Resume scheduling of sync jobs'
-                        'unit:Print the systemd service unit name for a repository'
-                    )
-                    _arguments \
-                        '--socket[Admin Unix domain socket path]:socket:_files' \
-                        '--url[Optional HTTP base URL]:url:' \
-                        '1: :->ctl_cmd'
-                    if [[ "$state" == ctl_cmd ]]; then
-                        _describe -t commands 'sisyphus ctl command' ctl_commands
-                    fi
-                    ;;
-                exec)
-                    _arguments \
-                        '(-c --config --conf)'{-c,--config,--conf}'[Path to canonical TOML config]:config file:_files -g "*.toml"' \
-                        '--instance[Systemd-encoded instance name]:instance:' \
-                        '--allow-disabled[Allow executing a disabled repository]' \
-                        '1:repository:'
-                    ;;
-                serve)
-                    _arguments \
-                        '(-c --conf --config)'{-c,--conf,--config}'[Path to canonical TOML config]:config file:_files -g "*.toml"' \
-                        '--checkpoint[Override checkpoint file path]:file:_files' \
-                        '--backend[Override execution backend]:backend:(local systemd)' \
-                        '--systemd-template[Override systemd service template]:template:' \
-                        '--systemd-slice[Override systemd slice name]:slice:' \
-                        '--runs-dir[Override durable runlog directory]:dir:_directories' \
-                        '--public-api-listen[Override public read-only API TCP listen address(es)]:addr:' \
-                        '--admin-unix-socket[Override admin Unix socket path]:path:_files' \
-                        '--admin-api-listen[Override admin TCP API listen address(es)]:addr:' \
-                        '--metrics-listen[Override Prometheus metrics listen address(es)]:addr:' \
-                        '--log-level[Override log level]:level:(error warn info debug trace)'
-                    ;;
-            esac
-            ;;
-    esac
+    local context curcontext="$curcontext" state line
+    _arguments "${_arguments_options[@]}" : \
+'*-c+[Path(s) to canonical KDL configuration file(s); may be repeated to layer files in order]:FILE:_files' \
+'*--config=[Path(s) to canonical KDL configuration file(s); may be repeated to layer files in order]:FILE:_files' \
+'*--conf=[Path(s) to canonical KDL configuration file(s); may be repeated to layer files in order]:FILE:_files' \
+'--checkpoint=[Override checkpoint file path]:FILE:_files' \
+'--backend=[Override execution backend (\`local\` or \`systemd\`)]:BACKEND:(local systemd)' \
+'--systemd-template=[Override systemd service template name (e.g. \`sisyphus-sync@.service\`; no \`%\` specifiers)]:TEMPLATE:_default' \
+'--systemd-slice=[Override systemd slice name (e.g. \`sisyphus-sync.slice\`)]:SLICE:_default' \
+'--runs-dir=[Override durable runlog directory path]:DIR:_files' \
+'--public-api-listen=[Override public read-only API TCP listen address(es), comma-separated (empty to disable)]:ADDR[,ADDR...]:_default' \
+'--admin-unix-socket=[Override admin Unix socket path (mode 0600)]:PATH:_files' \
+'--admin-api-listen=[Override dedicated admin TCP API listen address(es), comma-separated (empty to disable)]:ADDR[,ADDR...]:_default' \
+'--metrics-listen=[Override Prometheus metrics TCP listen address(es), comma-separated (empty to disable)]:ADDR[,ADDR...]:_default' \
+'--log-level=[Override log level (\`error\`, \`warn\`, \`info\`, \`debug\`, \`trace\`)]:LEVEL:_default' \
+'-v[Print version information]' \
+'--version[Print version information]' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_sisyphus_commands" \
+"*::: :->sisyphus" \
+&& ret=0
+    case $state in
+    (sisyphus)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:sisyphus-command-$line[1]:"
+        case $line[1] in
+            (serve)
+_arguments "${_arguments_options[@]}" : \
+'*-c+[Path(s) to canonical KDL configuration file(s); may be repeated to layer files in order]:FILE:_files' \
+'*--config=[Path(s) to canonical KDL configuration file(s); may be repeated to layer files in order]:FILE:_files' \
+'*--conf=[Path(s) to canonical KDL configuration file(s); may be repeated to layer files in order]:FILE:_files' \
+'--checkpoint=[Override checkpoint file path]:FILE:_files' \
+'--backend=[Override execution backend (\`local\` or \`systemd\`)]:BACKEND:(local systemd)' \
+'--systemd-template=[Override systemd service template name (e.g. \`sisyphus-sync@.service\`; no \`%\` specifiers)]:TEMPLATE:_default' \
+'--systemd-slice=[Override systemd slice name (e.g. \`sisyphus-sync.slice\`)]:SLICE:_default' \
+'--runs-dir=[Override durable runlog directory path]:DIR:_files' \
+'--public-api-listen=[Override public read-only API TCP listen address(es), comma-separated (empty to disable)]:ADDR[,ADDR...]:_default' \
+'--admin-unix-socket=[Override admin Unix socket path (mode 0600)]:PATH:_files' \
+'--admin-api-listen=[Override dedicated admin TCP API listen address(es), comma-separated (empty to disable)]:ADDR[,ADDR...]:_default' \
+'--metrics-listen=[Override Prometheus metrics TCP listen address(es), comma-separated (empty to disable)]:ADDR[,ADDR...]:_default' \
+'--log-level=[Override log level (\`error\`, \`warn\`, \`info\`, \`debug\`, \`trace\`)]:LEVEL:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(exec)
+_arguments "${_arguments_options[@]}" : \
+'*-c+[Path(s) to KDL configuration file(s); may be repeated to layer files in order]:FILE:_files' \
+'*--config=[Path(s) to KDL configuration file(s); may be repeated to layer files in order]:FILE:_files' \
+'*--conf=[Path(s) to KDL configuration file(s); may be repeated to layer files in order]:FILE:_files' \
+'--instance=[Systemd-encoded instance name (e.g. from \`--instance %i\`); always decoded reversibly]:ENCODED:_default' \
+'--allow-disabled[Allow executing a repository marked \`sync enabled=#false\`]' \
+'--dry-run[Print the resolved executable, argv, and \`SISYPHUS_*\` environment as JSON without executing]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::repo -- Literal repository name (exact match, never decoded):_default' \
+&& ret=0
+;;
+(record)
+_arguments "${_arguments_options[@]}" : \
+'--runs-dir=[Directory where durable JSON completion records are written]:DIR:_files' \
+'--unit=[Full systemd unit name (e.g. from \`--unit %n\`)]:UNIT:_default' \
+'--invocation-id=[Optional explicit invocation ID override (defaults to \`\$INVOCATION_ID\` or D-Bus)]:ID:_default' \
+'--service-result=[Optional explicit service result override (defaults to \`\$SERVICE_RESULT\` or D-Bus)]:RESULT:_default' \
+'--exit-code=[Optional explicit exit code override (defaults to \`\$EXIT_CODE\` or D-Bus)]:CODE:_default' \
+'--exit-status=[Optional explicit numeric exit status override (defaults to \`\$EXIT_STATUS\` or D-Bus)]:STATUS:_default' \
+'--no-dbus[Skip querying systemd D-Bus for timing and cgroup accounting counters]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':instance -- Systemd-encoded instance string (e.g. `%i`):_default' \
+&& ret=0
+;;
+(ctl)
+_arguments "${_arguments_options[@]}" : \
+'--socket=[Path to the admin Unix domain socket]:PATH:_files' \
+'--url=[Optional HTTP base URL (e.g. \`http\://127.0.0.1\:7001\`) instead of Unix socket]:URL:_default' \
+'--timeout=[Total connect + request/response timeout (e.g. \`15s\`, \`1min\`)]:DURATION:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_sisyphus__subcmd__ctl_commands" \
+"*::: :->ctl" \
+&& ret=0
+
+    case $state in
+    (ctl)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:sisyphus-ctl-command-$line[1]:"
+        case $line[1] in
+            (status)
+_arguments "${_arguments_options[@]}" : \
+'--json[Output raw JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::worker -- Optional worker name to inspect:_default' \
+&& ret=0
+;;
+(start)
+_arguments "${_arguments_options[@]}" : \
+'--force[Bypass \`concurrent_limit\` and launch immediately]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':worker:_default' \
+&& ret=0
+;;
+(stop)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+':worker:_default' \
+&& ret=0
+;;
+(restart)
+_arguments "${_arguments_options[@]}" : \
+'--force[Bypass \`concurrent_limit\` and launch immediately]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':worker:_default' \
+&& ret=0
+;;
+(reload)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(pause)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(resume)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(unit)
+_arguments "${_arguments_options[@]}" : \
+'*-c+[Optional KDL config file(s) to read \`executor.unit-template\` from (defaults to \`/etc/sisyphus/runtime.kdl\` if present)]:FILE:_files' \
+'*--config=[Optional KDL config file(s) to read \`executor.unit-template\` from (defaults to \`/etc/sisyphus/runtime.kdl\` if present)]:FILE:_files' \
+'*--conf=[Optional KDL config file(s) to read \`executor.unit-template\` from (defaults to \`/etc/sisyphus/runtime.kdl\` if present)]:FILE:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+':worker:_default' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_sisyphus__subcmd__ctl__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:sisyphus-ctl-help-command-$line[1]:"
+        case $line[1] in
+            (status)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(start)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(stop)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(restart)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(reload)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(pause)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(resume)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(unit)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
+(config)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_sisyphus__subcmd__config_commands" \
+"*::: :->config" \
+&& ret=0
+
+    case $state in
+    (config)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:sisyphus-config-command-$line[1]:"
+        case $line[1] in
+            (check)
+_arguments "${_arguments_options[@]}" : \
+'*-c+[Path(s) to KDL configuration file(s); may be repeated to layer files in order]:FILE:_files' \
+'*--config=[Path(s) to KDL configuration file(s); may be repeated to layer files in order]:FILE:_files' \
+'*--conf=[Path(s) to KDL configuration file(s); may be repeated to layer files in order]:FILE:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(show)
+_arguments "${_arguments_options[@]}" : \
+'*-c+[Path(s) to KDL configuration file(s); may be repeated to layer files in order]:FILE:_files' \
+'*--config=[Path(s) to KDL configuration file(s); may be repeated to layer files in order]:FILE:_files' \
+'*--conf=[Path(s) to KDL configuration file(s); may be repeated to layer files in order]:FILE:_files' \
+'--repo=[Optional repository name to inspect]:NAME:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_sisyphus__subcmd__config__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:sisyphus-config-help-command-$line[1]:"
+        case $line[1] in
+            (check)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(show)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
+(completions)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+':shell -- Target shell (`zsh`, `bash`, `fish`, etc.):(bash elvish fish powershell zsh)' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_sisyphus__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:sisyphus-help-command-$line[1]:"
+        case $line[1] in
+            (serve)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(exec)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(record)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(ctl)
+_arguments "${_arguments_options[@]}" : \
+":: :_sisyphus__subcmd__help__subcmd__ctl_commands" \
+"*::: :->ctl" \
+&& ret=0
+
+    case $state in
+    (ctl)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:sisyphus-help-ctl-command-$line[1]:"
+        case $line[1] in
+            (status)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(start)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(stop)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(restart)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(reload)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(pause)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(resume)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(unit)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+(config)
+_arguments "${_arguments_options[@]}" : \
+":: :_sisyphus__subcmd__help__subcmd__config_commands" \
+"*::: :->config" \
+&& ret=0
+
+    case $state in
+    (config)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:sisyphus-help-config-command-$line[1]:"
+        case $line[1] in
+            (check)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(show)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+(completions)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
 }
 
-_sisyphus "$@"
+(( $+functions[_sisyphus_commands] )) ||
+_sisyphus_commands() {
+    local commands; commands=(
+'serve:Run the Sisyphus scheduling daemon, HTTP API, and Prometheus exporter' \
+'exec:Resolve a repository from KDL config and exec its sync script in place' \
+'record:Write a durable completion record for a systemd sync job (invoked from ExecStopPost=)' \
+'ctl:Inspect and control a running Sisyphus daemon over its admin Unix socket' \
+'config:Validate or inspect layered KDL configuration files' \
+'completions:Generate shell completion scripts to stdout' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'sisyphus commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__completions_commands] )) ||
+_sisyphus__subcmd__completions_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus completions commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__config_commands] )) ||
+_sisyphus__subcmd__config_commands() {
+    local commands; commands=(
+'check:Parse, layer, and validate one or more KDL configuration files' \
+'show:Print the fully resolved configuration (or a single repository) as JSON' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'sisyphus config commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__config__subcmd__check_commands] )) ||
+_sisyphus__subcmd__config__subcmd__check_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus config check commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__config__subcmd__help_commands] )) ||
+_sisyphus__subcmd__config__subcmd__help_commands() {
+    local commands; commands=(
+'check:Parse, layer, and validate one or more KDL configuration files' \
+'show:Print the fully resolved configuration (or a single repository) as JSON' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'sisyphus config help commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__config__subcmd__help__subcmd__check_commands] )) ||
+_sisyphus__subcmd__config__subcmd__help__subcmd__check_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus config help check commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__config__subcmd__help__subcmd__help_commands] )) ||
+_sisyphus__subcmd__config__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus config help help commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__config__subcmd__help__subcmd__show_commands] )) ||
+_sisyphus__subcmd__config__subcmd__help__subcmd__show_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus config help show commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__config__subcmd__show_commands] )) ||
+_sisyphus__subcmd__config__subcmd__show_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus config show commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__ctl_commands] )) ||
+_sisyphus__subcmd__ctl_commands() {
+    local commands; commands=(
+'status:Show manager overview or a specific worker'\''s status' \
+'start:Trigger an immediate sync for a worker' \
+'stop:Stop an active, queued, or retrying worker' \
+'restart:Stop (if running) and re-trigger a worker' \
+'reload:Reload configuration from disk (preserving daemon CLI overrides)' \
+'pause:Pause scheduling of new sync jobs (running jobs keep running)' \
+'resume:Resume scheduling of sync jobs' \
+'unit:Print the systemd service unit name for a repository (offline, no daemon required)' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'sisyphus ctl commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__ctl__subcmd__help_commands] )) ||
+_sisyphus__subcmd__ctl__subcmd__help_commands() {
+    local commands; commands=(
+'status:Show manager overview or a specific worker'\''s status' \
+'start:Trigger an immediate sync for a worker' \
+'stop:Stop an active, queued, or retrying worker' \
+'restart:Stop (if running) and re-trigger a worker' \
+'reload:Reload configuration from disk (preserving daemon CLI overrides)' \
+'pause:Pause scheduling of new sync jobs (running jobs keep running)' \
+'resume:Resume scheduling of sync jobs' \
+'unit:Print the systemd service unit name for a repository (offline, no daemon required)' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'sisyphus ctl help commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__ctl__subcmd__help__subcmd__help_commands] )) ||
+_sisyphus__subcmd__ctl__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus ctl help help commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__ctl__subcmd__help__subcmd__pause_commands] )) ||
+_sisyphus__subcmd__ctl__subcmd__help__subcmd__pause_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus ctl help pause commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__ctl__subcmd__help__subcmd__reload_commands] )) ||
+_sisyphus__subcmd__ctl__subcmd__help__subcmd__reload_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus ctl help reload commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__ctl__subcmd__help__subcmd__restart_commands] )) ||
+_sisyphus__subcmd__ctl__subcmd__help__subcmd__restart_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus ctl help restart commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__ctl__subcmd__help__subcmd__resume_commands] )) ||
+_sisyphus__subcmd__ctl__subcmd__help__subcmd__resume_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus ctl help resume commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__ctl__subcmd__help__subcmd__start_commands] )) ||
+_sisyphus__subcmd__ctl__subcmd__help__subcmd__start_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus ctl help start commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__ctl__subcmd__help__subcmd__status_commands] )) ||
+_sisyphus__subcmd__ctl__subcmd__help__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus ctl help status commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__ctl__subcmd__help__subcmd__stop_commands] )) ||
+_sisyphus__subcmd__ctl__subcmd__help__subcmd__stop_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus ctl help stop commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__ctl__subcmd__help__subcmd__unit_commands] )) ||
+_sisyphus__subcmd__ctl__subcmd__help__subcmd__unit_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus ctl help unit commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__ctl__subcmd__pause_commands] )) ||
+_sisyphus__subcmd__ctl__subcmd__pause_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus ctl pause commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__ctl__subcmd__reload_commands] )) ||
+_sisyphus__subcmd__ctl__subcmd__reload_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus ctl reload commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__ctl__subcmd__restart_commands] )) ||
+_sisyphus__subcmd__ctl__subcmd__restart_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus ctl restart commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__ctl__subcmd__resume_commands] )) ||
+_sisyphus__subcmd__ctl__subcmd__resume_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus ctl resume commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__ctl__subcmd__start_commands] )) ||
+_sisyphus__subcmd__ctl__subcmd__start_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus ctl start commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__ctl__subcmd__status_commands] )) ||
+_sisyphus__subcmd__ctl__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus ctl status commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__ctl__subcmd__stop_commands] )) ||
+_sisyphus__subcmd__ctl__subcmd__stop_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus ctl stop commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__ctl__subcmd__unit_commands] )) ||
+_sisyphus__subcmd__ctl__subcmd__unit_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus ctl unit commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__exec_commands] )) ||
+_sisyphus__subcmd__exec_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus exec commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__help_commands] )) ||
+_sisyphus__subcmd__help_commands() {
+    local commands; commands=(
+'serve:Run the Sisyphus scheduling daemon, HTTP API, and Prometheus exporter' \
+'exec:Resolve a repository from KDL config and exec its sync script in place' \
+'record:Write a durable completion record for a systemd sync job (invoked from ExecStopPost=)' \
+'ctl:Inspect and control a running Sisyphus daemon over its admin Unix socket' \
+'config:Validate or inspect layered KDL configuration files' \
+'completions:Generate shell completion scripts to stdout' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'sisyphus help commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__help__subcmd__completions_commands] )) ||
+_sisyphus__subcmd__help__subcmd__completions_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus help completions commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__help__subcmd__config_commands] )) ||
+_sisyphus__subcmd__help__subcmd__config_commands() {
+    local commands; commands=(
+'check:Parse, layer, and validate one or more KDL configuration files' \
+'show:Print the fully resolved configuration (or a single repository) as JSON' \
+    )
+    _describe -t commands 'sisyphus help config commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__help__subcmd__config__subcmd__check_commands] )) ||
+_sisyphus__subcmd__help__subcmd__config__subcmd__check_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus help config check commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__help__subcmd__config__subcmd__show_commands] )) ||
+_sisyphus__subcmd__help__subcmd__config__subcmd__show_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus help config show commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__help__subcmd__ctl_commands] )) ||
+_sisyphus__subcmd__help__subcmd__ctl_commands() {
+    local commands; commands=(
+'status:Show manager overview or a specific worker'\''s status' \
+'start:Trigger an immediate sync for a worker' \
+'stop:Stop an active, queued, or retrying worker' \
+'restart:Stop (if running) and re-trigger a worker' \
+'reload:Reload configuration from disk (preserving daemon CLI overrides)' \
+'pause:Pause scheduling of new sync jobs (running jobs keep running)' \
+'resume:Resume scheduling of sync jobs' \
+'unit:Print the systemd service unit name for a repository (offline, no daemon required)' \
+    )
+    _describe -t commands 'sisyphus help ctl commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__help__subcmd__ctl__subcmd__pause_commands] )) ||
+_sisyphus__subcmd__help__subcmd__ctl__subcmd__pause_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus help ctl pause commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__help__subcmd__ctl__subcmd__reload_commands] )) ||
+_sisyphus__subcmd__help__subcmd__ctl__subcmd__reload_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus help ctl reload commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__help__subcmd__ctl__subcmd__restart_commands] )) ||
+_sisyphus__subcmd__help__subcmd__ctl__subcmd__restart_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus help ctl restart commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__help__subcmd__ctl__subcmd__resume_commands] )) ||
+_sisyphus__subcmd__help__subcmd__ctl__subcmd__resume_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus help ctl resume commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__help__subcmd__ctl__subcmd__start_commands] )) ||
+_sisyphus__subcmd__help__subcmd__ctl__subcmd__start_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus help ctl start commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__help__subcmd__ctl__subcmd__status_commands] )) ||
+_sisyphus__subcmd__help__subcmd__ctl__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus help ctl status commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__help__subcmd__ctl__subcmd__stop_commands] )) ||
+_sisyphus__subcmd__help__subcmd__ctl__subcmd__stop_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus help ctl stop commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__help__subcmd__ctl__subcmd__unit_commands] )) ||
+_sisyphus__subcmd__help__subcmd__ctl__subcmd__unit_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus help ctl unit commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__help__subcmd__exec_commands] )) ||
+_sisyphus__subcmd__help__subcmd__exec_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus help exec commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__help__subcmd__help_commands] )) ||
+_sisyphus__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus help help commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__help__subcmd__record_commands] )) ||
+_sisyphus__subcmd__help__subcmd__record_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus help record commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__help__subcmd__serve_commands] )) ||
+_sisyphus__subcmd__help__subcmd__serve_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus help serve commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__record_commands] )) ||
+_sisyphus__subcmd__record_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus record commands' commands "$@"
+}
+(( $+functions[_sisyphus__subcmd__serve_commands] )) ||
+_sisyphus__subcmd__serve_commands() {
+    local commands; commands=()
+    _describe -t commands 'sisyphus serve commands' commands "$@"
+}
+
+if [ "$funcstack[1]" = "_sisyphus" ]; then
+    _sisyphus "$@"
+else
+    compdef _sisyphus sisyphus
+fi

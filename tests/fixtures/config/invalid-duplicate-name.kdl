@@ -1,0 +1,2 @@
+repo "a" { sync external }
+repo "a" { sync external }

@@ -1,0 +1,1 @@
+repo "a" { sync external; mirrorz link-to="ghost" }

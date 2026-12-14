@@ -1,0 +1,43 @@
+// Canonical Sisyphus v0.1.0 configuration example (KDL v2.0.0)
+log-level info
+
+scheduler poll-interval="10s" concurrent-limit=5 checkpoint="/var/lib/mirror/sisyphus/checkpoint.json"
+metrics listen=":8081"
+
+api {
+    public listen="172.31.0.1:7001"
+    admin unix-socket="/run/sisyphus/sisyphus.sock"
+}
+
+executor systemd \
+    unit-template="sisyphus-sync@.service" \
+    slice="sisyphus-sync.slice" \
+    runs-dir="/var/lib/mirror/sisyphus/runs" \
+    stop-on-exit=#false \
+    record-missing-grace="30s"
+
+defaults {
+    sync max-attempts=5 retry-interval="1min"
+}
+
+template "rsync" {
+    param "interval"
+    param "source"
+    sync script="/opt/mirror-workers/bin/rsync" \
+         interval="{interval}" source="{source}" path="/srv/mirror/{name}" timeout="6h"
+}
+
+template "redir" {
+    param "target"
+    sync external
+    serve redir target="{target}"
+}
+
+(rsync)repo "example/rsync" interval="1h" source="rsync://example.org/example/" {
+    sync {
+        args "--delay-updates" "--exclude" "*/debug/*"
+        env ignore_vanish=#true use_proxy=#false
+    }
+}
+
+(redir)repo "example/redir" target="https://upstream.example.org/"

@@ -1,17 +1,13 @@
-name: Test
+name: CI
 
 on:
   push:
-    branches:
-      - master
+    branches: [master]
   pull_request:
-    branches:
-      - master
 
 jobs:
-  test:
-    name: Test
-    runs-on: ubuntu-24.04
+  rust:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -20,3 +16,19 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --exclude sisyphus-schema-python --all-targets -- -D warnings
       - run: cargo test --workspace --exclude sisyphus-schema-python
+
+  python-binding:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build and test Python bindings
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          python -m pip install maturin pytest
+          maturin develop --locked --manifest-path crates/sisyphus-schema-python/Cargo.toml
+          python -m pytest crates/sisyphus-schema-python/tests/test_sisyphus_schema.py

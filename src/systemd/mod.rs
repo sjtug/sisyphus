@@ -96,6 +96,9 @@ pub struct UnitState {
     pub load_state: String,
     pub active_state: String,
     pub sub_state: String,
+    /// A systemd job is queued or executing, even if the unit is still inactive.
+    #[serde(default)]
+    pub job_pending: bool,
     pub result: String,
     pub exec_main_code: String,
     pub exec_main_status: i32,
@@ -165,7 +168,9 @@ pub enum SystemdError {
 
 /// Async interface to systemd unit lifecycle, inspection, and signal subscription.
 pub trait SystemdClient: Send + Sync {
+    /// Enqueue a start. Success does not imply the new invocation is visible or running.
     fn start_unit<'a>(&'a self, unit: &'a str) -> BoxFuture<'a, Result<(), SystemdError>>;
+    /// Enqueue a stop (or succeed if absent). Reconcile to observe completion.
     fn stop_unit<'a>(&'a self, unit: &'a str) -> BoxFuture<'a, Result<(), SystemdError>>;
     fn reset_failed_unit<'a>(&'a self, unit: &'a str) -> BoxFuture<'a, Result<(), SystemdError>>;
     fn get_unit_state<'a>(

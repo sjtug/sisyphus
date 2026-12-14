@@ -32,7 +32,7 @@ pub enum ExecError {
     #[error("repository not found: {selector}")]
     RepoNotFound { selector: String },
 
-    #[error("repository {name:?} is disabled (pass --allow-disabled to override)")]
+    #[error("repository {name:?} has sync.enabled = false (pass --allow-disabled to override)")]
     RepoDisabled { name: String },
 
     #[error("repository {name:?} has sync.type = \"external\" and cannot be executed")]
@@ -76,8 +76,8 @@ pub struct PreparedCommand {
 
 /// Resolves a repository strictly according to the chosen [`RepoSelector`] mode.
 ///
-/// Rejects `sync.type = "external"` always, and rejects `disabled = true` unless
-/// `allow_disabled` is `true`.
+/// Rejects `sync.type = "external"` always, and rejects `sync.enabled = false`
+/// unless `allow_disabled` is `true`.
 pub fn resolve_repo<'a>(
     repos: &'a [ResolvedRepo],
     selector: RepoSelector<'_>,
@@ -102,14 +102,14 @@ pub fn resolve_repo<'a>(
                 selector: selector_desc,
             })?;
 
-    if repo.disabled && !allow_disabled {
-        return Err(ExecError::RepoDisabled {
+    if repo.sync.sync_type == SyncType::External {
+        return Err(ExecError::ExternalRepo {
             name: repo.name.clone(),
         });
     }
 
-    if repo.sync.sync_type == SyncType::External {
-        return Err(ExecError::ExternalRepo {
+    if !repo.sync.enabled && !allow_disabled {
+        return Err(ExecError::RepoDisabled {
             name: repo.name.clone(),
         });
     }
@@ -128,38 +128,38 @@ fn scalar_to_json(value: &ScalarValue) -> serde_json::Value {
     }
 }
 
-const SYNC_ENV_PREFIXES: &[&str] = &["SISYPHUS_", "LUG_"];
+/// Inherited environment variable prefixes stripped before injecting fresh
+/// repository-scoped `SISYPHUS_*` variables.
+const STRIPPED_ENV_PREFIXES: &[&str] = &["SISYPHUS_", "LUG_"];
+const EXPORT_ENV_PREFIX: &str = "SISYPHUS_";
 
-/// Builds the strictly bounded `SISYPHUS_*` (and backwards-compatible `LUG_*`)
-/// environment variables for a repository.
+/// Builds the strictly bounded `SISYPHUS_*` environment variables for a repository.
 ///
-/// For each prefix in `SISYPHUS_` and `LUG_`, exports only:
-/// - `<PREFIX>name`
-/// - `<PREFIX>source` (if set)
-/// - `<PREFIX>path` (if set)
-/// - `<PREFIX><key>` for each entry in `sync.env` (`bool true` -> `"1"`, `bool false` -> omitted)
-/// - `<PREFIX>config_json` (flat JSON object containing only `name`, optional `source`,
+/// Exports only:
+/// - `SISYPHUS_name`
+/// - `SISYPHUS_source` (if set)
+/// - `SISYPHUS_path` (if set)
+/// - `SISYPHUS_<key>` for each entry in `sync.env` (`bool true` -> `"1"`, `bool false` -> `"0"`)
+/// - `SISYPHUS_config_json` (flat JSON object containing only `name`, optional `source`,
 ///   optional `path`, and `sync.env` keys with their typed values)
 ///
-/// Never exports `serve.*` or `mirrorz.*` fields.
+/// Never exports `serve.*`, `mirrorz.*`, or legacy `LUG_*` variables.
 pub fn build_sync_env_vars(repo: &ResolvedRepo) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     let mut config_json = BTreeMap::new();
 
-    let mut insert_prefixed = |suffix: &str, value: &str| {
-        for prefix in SYNC_ENV_PREFIXES {
-            env.insert(format!("{prefix}{suffix}"), value.to_owned());
-        }
+    let mut insert = |suffix: &str, value: &str| {
+        env.insert(format!("{EXPORT_ENV_PREFIX}{suffix}"), value.to_owned());
     };
 
-    insert_prefixed("name", &repo.name);
+    insert("name", &repo.name);
     config_json.insert(
         "name".to_owned(),
         serde_json::Value::String(repo.name.clone()),
     );
 
     if let Some(source) = &repo.sync.source {
-        insert_prefixed("source", source);
+        insert("source", source);
         config_json.insert(
             "source".to_owned(),
             serde_json::Value::String(source.clone()),
@@ -167,228 +167,46 @@ pub fn build_sync_env_vars(repo: &ResolvedRepo) -> BTreeMap<String, String> {
     }
 
     if let Some(path) = &repo.sync.path {
-        insert_prefixed("path", path);
+        insert("path", path);
         config_json.insert("path".to_owned(), serde_json::Value::String(path.clone()));
     }
 
     for (key, value) in &repo.sync.env {
-        if let Some(rendered) = value.to_env_value() {
-            insert_prefixed(key, &rendered);
-        }
+        insert(key, &value.to_env_value());
         config_json.insert(key.clone(), scalar_to_json(value));
     }
 
     let serialized = serde_json::to_string(&config_json)
         .expect("flat sync config JSON serialization is infallible");
-    insert_prefixed("config_json", &serialized);
+    insert("config_json", &serialized);
 
     env
 }
 
-fn is_env_name_start(ch: char) -> bool {
-    ch.is_ascii_alphabetic() || ch == '_'
-}
-
-fn is_env_name_cont(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_'
-}
-
-fn is_sync_env_key(key: &OsStr) -> bool {
+fn is_stripped_env_key(key: &OsStr) -> bool {
     #[cfg(unix)]
     {
         let bytes = key.as_bytes();
-        SYNC_ENV_PREFIXES
+        STRIPPED_ENV_PREFIXES
             .iter()
             .any(|prefix| bytes.starts_with(prefix.as_bytes()))
     }
     #[cfg(not(unix))]
     {
-        key.to_str()
-            .is_some_and(|s| SYNC_ENV_PREFIXES.iter().any(|prefix| s.starts_with(prefix)))
+        key.to_str().is_some_and(|s| {
+            STRIPPED_ENV_PREFIXES
+                .iter()
+                .any(|prefix| s.starts_with(prefix))
+        })
     }
 }
 
-fn lookup_env_utf8(env: &BTreeMap<OsString, OsString>, name: &str) -> Result<String, String> {
-    match env.get(OsStr::new(name)) {
-        None => Ok(String::new()),
-        Some(raw) => raw
-            .to_str()
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| format!("environment variable {name:?} contains non-UTF-8 bytes")),
-    }
-}
-
-fn expand_dollar(
-    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-    env: &BTreeMap<OsString, OsString>,
-) -> Result<String, String> {
-    match chars.peek().copied() {
-        Some('(') => Err("command substitution $(...) is not supported".to_owned()),
-        Some('{') => {
-            chars.next();
-            let mut name = String::new();
-            let mut closed = false;
-            for ch in chars.by_ref() {
-                if ch == '}' {
-                    closed = true;
-                    break;
-                }
-                name.push(ch);
-            }
-            if !closed {
-                return Err("unterminated ${...} variable expansion".to_owned());
-            }
-            let mut name_chars = name.chars();
-            let valid = name_chars
-                .next()
-                .is_some_and(|first| is_env_name_start(first) && name_chars.all(is_env_name_cont));
-            if !valid {
-                return Err(format!("invalid variable name in ${{{name}}}"));
-            }
-            lookup_env_utf8(env, &name)
-        }
-        Some(ch) if is_env_name_start(ch) => {
-            let mut name = String::new();
-            while let Some(&c) = chars.peek() {
-                if is_env_name_cont(c) {
-                    name.push(c);
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            lookup_env_utf8(env, &name)
-        }
-        _ => Ok("$".to_owned()),
-    }
-}
-
-/// Splits a command string using POSIX-style quoting and expands `$VAR` / `${VAR}`
-/// against `env` without invoking a shell or evaluating shell operators.
-pub fn split_and_expand_script(
-    script: &str,
-    env: &BTreeMap<OsString, OsString>,
-) -> Result<Vec<String>, String> {
-    if script.contains('\0') {
-        return Err("script must not contain NUL bytes".to_owned());
-    }
-
-    let mut args = Vec::new();
-    let mut current = String::new();
-    let mut word_started = false;
-    let mut chars = script.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        match ch {
-            ' ' | '\t' | '\n' | '\r' => {
-                if word_started {
-                    args.push(std::mem::take(&mut current));
-                    word_started = false;
-                }
-            }
-            '\'' => {
-                word_started = true;
-                let mut closed = false;
-                for c in chars.by_ref() {
-                    if c == '\'' {
-                        closed = true;
-                        break;
-                    }
-                    current.push(c);
-                }
-                if !closed {
-                    return Err("unterminated single quote".to_owned());
-                }
-            }
-            '"' => {
-                word_started = true;
-                let mut closed = false;
-                while let Some(c) = chars.next() {
-                    match c {
-                        '"' => {
-                            closed = true;
-                            break;
-                        }
-                        '\\' => match chars.next() {
-                            Some(escaped @ ('"' | '\\' | '$' | '`')) => current.push(escaped),
-                            Some('\n') => {}
-                            Some('\r') if chars.peek() == Some(&'\n') => {
-                                chars.next();
-                            }
-                            Some(other) => {
-                                current.push('\\');
-                                current.push(other);
-                            }
-                            None => return Err("unterminated double quote".to_owned()),
-                        },
-                        '`' => {
-                            return Err(
-                                "command substitution using backticks is not supported".to_owned()
-                            );
-                        }
-                        '$' => {
-                            let expanded = expand_dollar(&mut chars, env)?;
-                            if expanded.contains('\0') {
-                                return Err("expanded variable contains NUL byte".to_owned());
-                            }
-                            current.push_str(&expanded);
-                        }
-                        other => current.push(other),
-                    }
-                }
-                if !closed {
-                    return Err("unterminated double quote".to_owned());
-                }
-            }
-            '\\' => match chars.next() {
-                Some('\n') => {}
-                Some('\r') if chars.peek() == Some(&'\n') => {
-                    chars.next();
-                }
-                Some(escaped) => {
-                    word_started = true;
-                    current.push(escaped);
-                }
-                None => return Err("trailing backslash".to_owned()),
-            },
-            '$' => {
-                let expanded = expand_dollar(&mut chars, env)?;
-                if expanded.contains('\0') {
-                    return Err("expanded variable contains NUL byte".to_owned());
-                }
-                if !expanded.is_empty() {
-                    word_started = true;
-                    current.push_str(&expanded);
-                }
-            }
-            '|' | '&' | ';' | '<' | '>' | '(' | ')' | '`' => {
-                return Err(format!(
-                    "shell operator {ch:?} is not supported; quote or escape it if meant literally"
-                ));
-            }
-            other => {
-                word_started = true;
-                current.push(other);
-            }
-        }
-    }
-
-    if word_started {
-        args.push(current);
-    }
-
-    if args.is_empty() {
-        return Err("command is empty".to_owned());
-    }
-
-    Ok(args)
-}
-
-/// Prepares the executable, argv, sanitized + bounded environment, and optional
-/// `RLIMIT_AS` limit for a resolved repository.
+/// Prepares the literal executable, argv, sanitized + bounded `SISYPHUS_*`
+/// environment, and optional `RLIMIT_AS` limit for a resolved repository.
 ///
-/// Inherited `SISYPHUS_*` and `LUG_*` environment variables are stripped before `$VAR`
-/// expansion and before injecting this repository's bounded sync variables.
+/// Inherited `SISYPHUS_*` and `LUG_*` variables are stripped before injecting
+/// this repository's `SISYPHUS_*` variables. No shell parsing or environment
+/// expansion is performed on `script` or `args`.
 pub fn prepare_command<I, K, V>(
     repo: &ResolvedRepo,
     base_env: I,
@@ -404,34 +222,37 @@ where
         });
     }
 
-    let script = repo
+    let program = repo
         .sync
         .script
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| ExecError::MissingScript {
             name: repo.name.clone(),
-        })?;
+        })?
+        .to_owned();
+
+    if program.contains('\0') {
+        return Err(ExecError::InvalidScript {
+            name: repo.name.clone(),
+            reason: "executable path must not contain NUL bytes".to_owned(),
+        });
+    }
+
+    for (idx, arg) in repo.sync.args.iter().enumerate() {
+        if arg.contains('\0') {
+            return Err(ExecError::InvalidScript {
+                name: repo.name.clone(),
+                reason: format!("args[{idx}] must not contain NUL bytes"),
+            });
+        }
+    }
 
     let mut env: BTreeMap<OsString, OsString> = base_env
         .into_iter()
         .map(|(k, v)| (k.into(), v.into()))
-        .filter(|(k, _)| !is_sync_env_key(k))
+        .filter(|(k, _)| !is_stripped_env_key(k))
         .collect();
-
-    let mut words =
-        split_and_expand_script(script, &env).map_err(|reason| ExecError::InvalidScript {
-            name: repo.name.clone(),
-            reason,
-        })?;
-
-    let program = words.remove(0);
-    if program.is_empty() {
-        return Err(ExecError::InvalidScript {
-            name: repo.name.clone(),
-            reason: "executable path must not be empty".to_owned(),
-        });
-    }
 
     env.extend(
         build_sync_env_vars(repo)
@@ -454,7 +275,7 @@ where
 
     Ok(PreparedCommand {
         program,
-        args: words,
+        args: repo.sync.args.clone(),
         env,
         rlimit_mem_bytes,
     })
@@ -523,12 +344,14 @@ pub fn exec_prepared(prepared: &PreparedCommand) -> ExecError {
     let mut cmd = Command::new(&prepared.program);
     cmd.args(&prepared.args);
     cmd.env_clear();
-    cmd.envs(&prepared.env);
+    for (k, v) in &prepared.env {
+        cmd.env(k, v);
+    }
 
-    let source = cmd.exec();
+    let err = cmd.exec();
     ExecError::ExecFailed {
         program: prepared.program.clone(),
-        source,
+        source: err,
     }
 }
 
@@ -538,8 +361,6 @@ pub fn exec_prepared(_prepared: &PreparedCommand) -> ExecError {
 }
 
 /// Prepares and executes `repo` in place using the current process environment.
-///
-/// Only returns on failure.
 pub fn exec_repo(repo: &ResolvedRepo) -> ExecError {
     match prepare_command(repo, std::env::vars_os()) {
         Ok(prepared) => exec_prepared(&prepared),
@@ -551,174 +372,57 @@ pub fn exec_repo(repo: &ResolvedRepo) -> ExecError {
 mod tests {
     use super::*;
     use sisyphus_schema::config::Config;
+    use sisyphus_schema::systemd::encode_instance;
 
     fn sample_config() -> Config {
-        Config::from_toml_str(
+        Config::from_kdl_str(
             r#"
-[defaults.sync]
-type = "shell_script"
-interval = "1min"
-retry = 3
-retry_interval = "10s"
+repo "a/_b" {
+    sync script="/opt/mirror-workers/bin/rsync" interval="1h" source="rsync://example.org/a/" path="/srv/mirror/{name}" rlimit-mem="512MiB" {
+        args "--exclude" "*/debug/*" "" "$LITERAL_NOT_EXPANDED"
+        env use_proxy=#true ignore_vanish=#false keep=2 ratio=0.5 tag="hello"
+    }
+    serve rsync-gateway s3-bucket="secret-bucket"
+}
 
-[defaults.sync.env]
-inherited_true = true
-overridden_false = true
+repo "paused-repo" {
+    sync enabled=#false script="/bin/true" interval="1h"
+}
 
-[repos."a/b".sync]
-script = '''/worker-script/sync.sh --flag "$CUSTOM_DIR/sub" '$CUSTOM_DIR/literal' --arg=${SIMPLE_VAR}'''
-source = "rsync://upstream.example/ab/"
-path = "/srv/mirrors/a/b"
-rlimit_mem = "256MiB"
-
-[repos."a/b".sync.env]
-overridden_false = false
-count = 42
-ratio = 1.5
-target = "git@mirror.example:a/b.git"
-
-[repos."a/b".serve]
-mode = "redir"
-target = "https://redirect.example/a/b"
-s3_bucket = "bucket-secret"
-no_redir_http = true
-extra_directives = ["header X-Test 1"]
-
-[repos."a/b".mirrorz]
-url = "https://mirrorz.example/a/b"
-link_to = "other"
-
-[repos.a_sb.sync]
-script = "/worker-script/literal-a-sb.sh"
-
-[repos."a/_b".sync]
-script = "/worker-script/slash-underscore.sh"
-
-[repos."a_/b".sync]
-script = "/worker-script/underscore-slash.sh"
-
-[repos.disabled-repo]
-disabled = true
-[repos.disabled-repo.sync]
-script = "/worker-script/disabled.sh"
-
-[repos.external-repo.sync]
-type = "external"
+repo "external-repo" {
+    sync external
+    serve mirror-intel
+}
 "#,
         )
         .expect("sample config should parse")
     }
 
     #[test]
-    fn resolve_repo_distinguishes_encoded_instance_from_literal_collision() {
+    fn resolves_literal_and_instance_strictly() {
         let cfg = sample_config();
+        let encoded = encode_instance("a/_b").unwrap();
 
-        // Both "a/b" (encoded: "a_sb") and literal "a_sb" (encoded: "a__sb") exist.
-        assert_eq!(
-            resolve_repo(&cfg.repos, RepoSelector::Instance("a_sb"), false)
-                .unwrap()
-                .name,
-            "a/b"
-        );
-        assert_eq!(
-            resolve_repo(&cfg.repos, RepoSelector::Literal("a_sb"), false)
-                .unwrap()
-                .name,
-            "a_sb"
-        );
-        assert_eq!(
-            resolve_repo(&cfg.repos, RepoSelector::Instance("a__sb"), false)
-                .unwrap()
-                .name,
-            "a_sb"
-        );
-        assert_eq!(
-            resolve_repo(&cfg.repos, RepoSelector::Literal("a/b"), false)
-                .unwrap()
-                .name,
-            "a/b"
-        );
+        let by_literal = resolve_repo(&cfg.repos, RepoSelector::Literal("a/_b"), false).unwrap();
+        assert_eq!(by_literal.name, "a/_b");
 
-        // Reversible tricky names: "a/_b" -> "a_s__b" vs "a_/b" -> "a___sb".
-        assert_eq!(
-            resolve_repo(&cfg.repos, RepoSelector::Instance("a_s__b"), false)
-                .unwrap()
-                .name,
-            "a/_b"
-        );
-        assert_eq!(
-            resolve_repo(&cfg.repos, RepoSelector::Instance("a___sb"), false)
-                .unwrap()
-                .name,
-            "a_/b"
-        );
-    }
+        let by_inst = resolve_repo(&cfg.repos, RepoSelector::Instance(&encoded), false).unwrap();
+        assert_eq!(by_inst.name, "a/_b");
 
-    #[test]
-    fn resolve_repo_never_falls_back_between_literal_and_instance() {
-        let only_slash = Config::from_toml_str(
-            r#"
-[repos."a/b".sync]
-type = "shell_script"
-interval = "1min"
-script = "/bin/true"
-"#,
-        )
-        .unwrap();
-
-        // Literal "a_sb" must NOT fall back to decoding into "a/b".
+        // Never falls back from Literal to Instance decoding.
         assert!(matches!(
-            resolve_repo(&only_slash.repos, RepoSelector::Literal("a_sb"), false),
+            resolve_repo(&cfg.repos, RepoSelector::Literal(&encoded), false),
             Err(ExecError::RepoNotFound { .. })
         ));
-        assert_eq!(
-            resolve_repo(&only_slash.repos, RepoSelector::Instance("a_sb"), false)
-                .unwrap()
-                .name,
-            "a/b"
-        );
 
-        let only_literal = Config::from_toml_str(
-            r#"
-[repos.a_sb.sync]
-type = "shell_script"
-interval = "1min"
-script = "/bin/true"
-"#,
-        )
-        .unwrap();
-
-        // Instance "a_sb" decodes to "a/b" and must NOT fall back to literal "a_sb".
+        // Paused repo requires --allow-disabled.
         assert!(matches!(
-            resolve_repo(&only_literal.repos, RepoSelector::Instance("a_sb"), false),
-            Err(ExecError::RepoNotFound { .. })
-        ));
-        assert_eq!(
-            resolve_repo(&only_literal.repos, RepoSelector::Instance("a__sb"), false)
-                .unwrap()
-                .name,
-            "a_sb"
-        );
-    }
-
-    #[test]
-    fn resolve_repo_rejects_disabled_and_external() {
-        let cfg = sample_config();
-
-        assert!(matches!(
-            resolve_repo(&cfg.repos, RepoSelector::Literal("disabled-repo"), false),
+            resolve_repo(&cfg.repos, RepoSelector::Literal("paused-repo"), false),
             Err(ExecError::RepoDisabled { .. })
         ));
-        assert_eq!(
-            resolve_repo(&cfg.repos, RepoSelector::Literal("disabled-repo"), true)
-                .unwrap()
-                .name,
-            "disabled-repo"
-        );
-        assert!(matches!(
-            resolve_repo(&cfg.repos, RepoSelector::Literal("external-repo"), false),
-            Err(ExecError::ExternalRepo { .. })
-        ));
+        assert!(resolve_repo(&cfg.repos, RepoSelector::Literal("paused-repo"), true).is_ok());
+
+        // External repo is always rejected.
         assert!(matches!(
             resolve_repo(&cfg.repos, RepoSelector::Literal("external-repo"), true),
             Err(ExecError::ExternalRepo { .. })
@@ -726,241 +430,68 @@ script = "/bin/true"
     }
 
     #[test]
-    fn bounded_env_omits_false_and_never_leaks_serve_or_mirrorz() {
+    fn prepares_literal_argv_and_sisyphus_only_env() {
         let cfg = sample_config();
-        let repo = resolve_repo(&cfg.repos, RepoSelector::Literal("a/b"), false).unwrap();
+        let repo = cfg.find_repo("a/_b").unwrap();
+        let prepared = prepare_command(
+            repo,
+            vec![
+                ("PATH", "/usr/bin"),
+                ("SISYPHUS_stale", "leak"),
+                ("LUG_stale", "leak"),
+                ("LUG_name", "old"),
+            ],
+        )
+        .unwrap();
 
-        let env = build_sync_env_vars(repo);
-        for prefix in ["SISYPHUS_", "LUG_"] {
-            assert_eq!(
-                env.get(&format!("{prefix}name")).map(String::as_str),
-                Some("a/b")
-            );
-            assert_eq!(
-                env.get(&format!("{prefix}source")).map(String::as_str),
-                Some("rsync://upstream.example/ab/")
-            );
-            assert_eq!(
-                env.get(&format!("{prefix}path")).map(String::as_str),
-                Some("/srv/mirrors/a/b")
-            );
-            assert_eq!(
-                env.get(&format!("{prefix}inherited_true"))
-                    .map(String::as_str),
-                Some("1")
-            );
-            assert!(!env.contains_key(&format!("{prefix}overridden_false")));
-            assert_eq!(
-                env.get(&format!("{prefix}count")).map(String::as_str),
-                Some("42")
-            );
-            assert_eq!(
-                env.get(&format!("{prefix}ratio")).map(String::as_str),
-                Some("1.5")
-            );
-            assert_eq!(
-                env.get(&format!("{prefix}target")).map(String::as_str),
-                Some("git@mirror.example:a/b.git")
-            );
-
-            // No serve.* or mirrorz.* leakage under either prefix.
-            for suffix in [
-                "mode",
-                "serve_mode",
-                "s3_bucket",
-                "no_redir_http",
-                "extra_directives",
-                "url",
-                "link_to",
-            ] {
-                let forbidden = format!("{prefix}{suffix}");
-                assert!(!env.contains_key(&forbidden), "unexpected key {forbidden}");
-            }
-
-            // config_json is flat and sync-scoped, retaining bool false.
-            let json: serde_json::Value =
-                serde_json::from_str(env.get(&format!("{prefix}config_json")).unwrap()).unwrap();
-            assert_eq!(
-                json,
-                serde_json::json!({
-                    "name": "a/b",
-                    "source": "rsync://upstream.example/ab/",
-                    "path": "/srv/mirrors/a/b",
-                    "inherited_true": true,
-                    "overridden_false": false,
-                    "count": 42,
-                    "ratio": 1.5,
-                    "target": "git@mirror.example:a/b.git",
-                })
-            );
-        }
-    }
-
-    #[test]
-    fn prepare_command_strips_inherited_sync_vars_and_expands_script() {
-        let cfg = sample_config();
-        let repo = resolve_repo(&cfg.repos, RepoSelector::Literal("a/b"), false).unwrap();
-
-        let base_env = [
-            ("PATH", "/usr/bin:/bin"),
-            ("CUSTOM_DIR", "/var/cache/my dir"),
-            ("SIMPLE_VAR", "val123"),
-            ("SISYPHUS_stale", "should-be-stripped"),
-            ("SISYPHUS_overridden_false", "1"),
-            ("SISYPHUS_serve_mode", "redir"),
-            ("LUG_stale", "should-be-stripped"),
-            ("LUG_overridden_false", "1"),
-            ("LUG_serve_mode", "redir"),
-        ];
-
-        let prepared = prepare_command(repo, base_env).unwrap();
-        assert_eq!(prepared.program, "/worker-script/sync.sh");
+        assert_eq!(prepared.program, "/opt/mirror-workers/bin/rsync");
         assert_eq!(
             prepared.args,
-            vec![
-                "--flag",
-                "/var/cache/my dir/sub",
-                "$CUSTOM_DIR/literal",
-                "--arg=val123",
-            ]
+            vec!["--exclude", "*/debug/*", "", "$LITERAL_NOT_EXPANDED"]
         );
-        assert_eq!(prepared.rlimit_mem_bytes, Some(256 * 1024 * 1024));
+        assert_eq!(prepared.rlimit_mem_bytes, Some(512 * 1024 * 1024));
 
-        // Normal env preserved.
+        // Inherited PATH preserved; stale SISYPHUS_* and LUG_* stripped; no LUG_* emitted.
         assert_eq!(
-            prepared
-                .env
-                .get(OsStr::new("PATH"))
-                .and_then(|v| v.to_str()),
-            Some("/usr/bin:/bin")
+            prepared.env.get(OsStr::new("PATH")),
+            Some(&OsString::from("/usr/bin"))
         );
+        assert!(!prepared.env.contains_key(OsStr::new("SISYPHUS_stale")));
+        assert!(!prepared.env.contains_key(OsStr::new("LUG_stale")));
+        assert!(!prepared.env.contains_key(OsStr::new("LUG_name")));
+        assert!(!prepared.env.contains_key(OsStr::new("SISYPHUS_s3_bucket")));
+
         assert_eq!(
-            prepared
-                .env
-                .get(OsStr::new("CUSTOM_DIR"))
-                .and_then(|v| v.to_str()),
-            Some("/var/cache/my dir")
-        );
-        // Inherited SISYPHUS_* and LUG_* stripped, including keys whose sync.env value is false.
-        for key in [
-            "SISYPHUS_stale",
-            "SISYPHUS_overridden_false",
-            "SISYPHUS_serve_mode",
-            "LUG_stale",
-            "LUG_overridden_false",
-            "LUG_serve_mode",
-        ] {
-            assert!(!prepared.env.contains_key(OsStr::new(key)), "leaked {key}");
-        }
-        // Bounded SISYPHUS_* and LUG_* present.
-        assert_eq!(
-            prepared
-                .env
-                .get(OsStr::new("SISYPHUS_name"))
-                .and_then(|v| v.to_str()),
-            Some("a/b")
+            prepared.env.get(OsStr::new("SISYPHUS_name")),
+            Some(&OsString::from("a/_b"))
         );
         assert_eq!(
-            prepared
-                .env
-                .get(OsStr::new("LUG_name"))
-                .and_then(|v| v.to_str()),
-            Some("a/b")
+            prepared.env.get(OsStr::new("SISYPHUS_path")),
+            Some(&OsString::from("/srv/mirror/a/_b"))
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn prepare_command_preserves_unrelated_non_utf8_env_and_errors_on_non_utf8_expansion() {
-        use std::os::unix::ffi::OsStringExt;
-
-        let cfg = Config::from_toml_str(
-            r#"
-[defaults.sync]
-type = "shell_script"
-interval = "1min"
-
-[repos.ok.sync]
-script = "/bin/echo $GOOD"
-
-[repos.bad-expand.sync]
-script = "/bin/echo $RAW_BYTES"
-"#,
-        )
-        .unwrap();
-
-        let raw_val = OsString::from_vec(b"raw\xffbytes".to_vec());
-        let sisyphus_raw_key = OsString::from_vec(b"SISYPHUS_raw\xffkey".to_vec());
-        let lug_raw_key = OsString::from_vec(b"LUG_raw\xffkey".to_vec());
-        let base_env = vec![
-            (OsString::from("GOOD"), OsString::from("hello")),
-            (OsString::from("RAW_BYTES"), raw_val.clone()),
-            (sisyphus_raw_key.clone(), OsString::from("strip-me")),
-            (lug_raw_key.clone(), OsString::from("strip-me")),
-        ];
-
-        let ok_repo = resolve_repo(&cfg.repos, RepoSelector::Literal("ok"), false).unwrap();
-        let prepared = prepare_command(ok_repo, base_env.clone()).unwrap();
-        assert_eq!(prepared.args, vec!["hello"]);
-        assert_eq!(prepared.env.get(OsStr::new("RAW_BYTES")), Some(&raw_val));
-        assert!(!prepared.env.contains_key(&sisyphus_raw_key));
-        assert!(!prepared.env.contains_key(&lug_raw_key));
-
-        let bad_repo =
-            resolve_repo(&cfg.repos, RepoSelector::Literal("bad-expand"), false).unwrap();
-        assert!(matches!(
-            prepare_command(bad_repo, base_env),
-            Err(ExecError::InvalidScript { .. })
-        ));
-    }
-
-    #[test]
-    fn split_and_expand_handles_multiline_quotes_and_rejects_shell_operators() {
-        let env = BTreeMap::from([(OsString::from("FOO"), OsString::from("bar"))]);
-
-        let words = split_and_expand_script(
-            "/worker-script/mirror-clone-v2.sh\n  --rewrite-url-prefix https://a.example/=/a/\n  \"\" '' \\$FOO $FOO ${FOO} ';' \\|",
-            &env,
-        )
-        .unwrap();
         assert_eq!(
-            words,
-            vec![
-                "/worker-script/mirror-clone-v2.sh",
-                "--rewrite-url-prefix",
-                "https://a.example/=/a/",
-                "",
-                "",
-                "$FOO",
-                "bar",
-                "bar",
-                ";",
-                "|",
-            ]
+            prepared.env.get(OsStr::new("SISYPHUS_use_proxy")),
+            Some(&OsString::from("1"))
+        );
+        // v0.1.0 explicit boolean false -> "0"
+        assert_eq!(
+            prepared.env.get(OsStr::new("SISYPHUS_ignore_vanish")),
+            Some(&OsString::from("0"))
+        );
+        assert_eq!(
+            prepared.env.get(OsStr::new("SISYPHUS_keep")),
+            Some(&OsString::from("2"))
         );
 
-        for bad in [
-            "echo a | cat",
-            "echo a && echo b",
-            "echo a; echo b",
-            "echo a > /tmp/x",
-            "echo a < /tmp/x",
-            "echo $(id)",
-            "echo \"$(id)\"",
-            "echo `id`",
-            "echo \"`id`\"",
-            "echo 'unclosed",
-            "echo \"unclosed",
-            "echo ${UNCLOSED",
-            "echo ${}",
-            "echo ${1BAD}",
-            "echo trailing\\",
-            "   \t\n  ",
-        ] {
-            assert!(
-                split_and_expand_script(bad, &env).is_err(),
-                "expected script {bad:?} to be rejected"
-            );
-        }
+        let json_str = prepared
+            .env
+            .get(OsStr::new("SISYPHUS_config_json"))
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(json_str).unwrap();
+        assert_eq!(parsed["ignore_vanish"], serde_json::Value::Bool(false));
+        assert_eq!(parsed["use_proxy"], serde_json::Value::Bool(true));
+        assert_eq!(parsed["name"], serde_json::Value::String("a/_b".to_owned()));
     }
 }

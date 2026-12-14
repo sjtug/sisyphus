@@ -1,9 +1,0 @@
-[repos.dup-repo.sync]
-type = "shell_script"
-script = "/worker-script/rsync.sh"
-interval = "1h"
-
-[repos.dup-repo.sync]
-type = "shell_script"
-script = "/worker-script/rsync.sh"
-interval = "2h"

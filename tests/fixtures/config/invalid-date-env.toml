@@ -1,7 +1,0 @@
-[repos.date-env.sync]
-type = "shell_script"
-script = "/worker-script/rsync.sh"
-interval = "1h"
-
-[repos.date-env.sync.env]
-snapshot_date = 2025-01-15

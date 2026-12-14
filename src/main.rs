@@ -1,7 +1,8 @@
+use std::io;
 use std::process::ExitCode;
 
-use clap::Parser;
-use sisyphus::cli::{Cli, Commands, ctl, exec, record, serve};
+use clap::{CommandFactory, Parser};
+use sisyphus::cli::{Cli, Commands, config, ctl, exec, record, serve};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -9,6 +10,12 @@ fn main() -> ExitCode {
         Some(Commands::Exec(args)) => exec::run(args),
         Some(Commands::Record(args)) => run_async(record::run(args)),
         Some(Commands::Ctl(args)) => run_async(ctl::run(args)),
+        Some(Commands::Config(args)) => config::run(args),
+        Some(Commands::Completions { shell }) => {
+            let mut cmd = Cli::command();
+            clap_complete::generate(shell, &mut cmd, "sisyphus", &mut io::stdout());
+            Ok(())
+        }
         Some(Commands::Serve(args)) => run_async(serve::run(args)),
         None => run_async(serve::run(cli.serve)),
     };
