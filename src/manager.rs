@@ -568,6 +568,37 @@ struct PendingLaunch {
     attempt: u32,
 }
 
+// Use the 60-second average for stalls affecting all non-idle tasks.
+// Ignore partial stalls ("some"), short spikes (avg10), and invalid samples.
+fn scheduled_limit(limit: usize, psi: &str) -> usize {
+    let avg = psi
+        .lines()
+        .find_map(|line| line.strip_prefix("full "))
+        .and_then(|line| {
+            line.split_whitespace()
+                .find_map(|s| s.strip_prefix("avg60="))
+        })
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| (0.0..=100.0).contains(v));
+    match avg {
+        Some(v) if v >= 40.0 => limit.min(2),
+        Some(v) if v >= 20.0 => limit.min(4),
+        _ => limit,
+    }
+}
+
+fn next_pending_launch(
+    queue: &VecDeque<PendingLaunch>,
+    active: usize,
+    scheduled_cap: usize,
+) -> Option<&PendingLaunch> {
+    queue.iter().find(|q| match q.origin {
+        LaunchOrigin::Scheduled => active < scheduled_cap,
+        LaunchOrigin::Manual => true,
+        LaunchOrigin::Restart { .. } => false, // handled separately, including --force
+    })
+}
+
 struct ManagerInner {
     running: bool,
     interval: TimeSpan,
@@ -2021,11 +2052,22 @@ impl Manager {
             dirty = true;
         }
 
-        while active_count_locked(inner) < inner.concurrent_limit {
-            let Some(queued) = inner
-                .pending_queue
-                .iter()
-                .find(|q| !matches!(q.origin, LaunchOrigin::Restart { .. }))
+        // Sample once per admission pass. Jobs left in the queue do not hold
+        // a worker slot or start their timeout while waiting for pressure to fall.
+        if inner.pending_queue.is_empty() {
+            return Ok(dirty);
+        }
+        let mut active = active_count_locked(inner);
+        if active >= inner.concurrent_limit {
+            return Ok(dirty);
+        }
+        let scheduled_cap = std::env::var_os("SISYPHUS_IO_PRESSURE")
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map_or(inner.concurrent_limit, |psi| {
+                scheduled_limit(inner.concurrent_limit, &psi)
+            });
+        while active < inner.concurrent_limit {
+            let Some(queued) = next_pending_launch(&inner.pending_queue, active, scheduled_cap)
             else {
                 break;
             };
@@ -2039,6 +2081,7 @@ impl Manager {
             )
             .await?;
             dirty = true;
+            active = active_count_locked(inner);
         }
 
         Ok(dirty)
@@ -2502,5 +2545,52 @@ fn build_worker_detail(inner: &ManagerInner, name: &str) -> WorkerDetail {
         tasks_current: entry.live.tasks_current,
         stdout: entry.stdout.clone(),
         stderr: entry.stderr.clone(),
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn pressure_only_caps_scheduled_work_for_valid_full_avg60() {
+        let high = "some avg60=99.99\nfull avg10=0.01 avg60=40.00 avg300=1.00 total=1000";
+        assert_eq!(scheduled_limit(6, high), 2);
+        assert_eq!(scheduled_limit(1, high), 1);
+        assert_eq!(scheduled_limit(6, "full avg60=20.0"), 4);
+        assert_eq!(scheduled_limit(6, "full avg60=39.99"), 4);
+        for sample in [
+            "full avg60=19.99",
+            "some avg60=60.00",
+            "full avg10=80.0",
+            "full avg60=?",
+            "full avg60=inf",
+            "full avg60=101.0",
+            "",
+        ] {
+            assert_eq!(scheduled_limit(6, sample), 6, "{sample}");
+        }
+    }
+
+    #[test]
+    fn pressure_defers_retries_but_does_not_block_manual_work() {
+        let launch = |origin, attempt| PendingLaunch {
+            worker: String::new(),
+            origin,
+            attempt,
+        };
+        let mut queue = VecDeque::from([
+            launch(LaunchOrigin::Restart { force: false }, 1),
+            launch(LaunchOrigin::Scheduled, 2),
+            launch(LaunchOrigin::Scheduled, 1),
+            launch(LaunchOrigin::Manual, 1),
+        ]);
+        assert_eq!(
+            next_pending_launch(&queue, 2, 2).unwrap().origin,
+            LaunchOrigin::Manual
+        );
+        queue.pop_back();
+        assert!(next_pending_launch(&queue, 3, 2).is_none());
+        assert_eq!(next_pending_launch(&queue, 2, 4).unwrap().attempt, 2);
     }
 }

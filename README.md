@@ -94,6 +94,21 @@ Merge & placeholder rules:
 
 See [`crates/sisyphus-schema/config.example.kdl`](crates/sisyphus-schema/config.example.kdl) for a complete example and [`BREAKING_CHANGE.md`](BREAKING_CHANGE.md) for the `v0.1.0` migration guide.
 
+## Optional I/O pressure admission control
+
+For hosts where sync jobs compete with serving traffic, set
+`SISYPHUS_IO_PRESSURE=/proc/pressure/io` in the daemon environment (not a
+worker's `env`). A cgroup v2 `io.pressure` file also works. Use a local PSI
+file: the scheduler reads it once per admission pass with pending work and
+available slots.
+
+When Linux reports `full avg60` of at least 20%, scheduled jobs and retries
+wait if four or more jobs are active. At 40% the threshold drops to two.
+The configured concurrency limit still applies. Already running jobs are not
+stopped, queued attempts keep their order, and manual triggers and restarts
+retain their existing limits and force semantics. Without the variable or a
+readable, valid sample, scheduling uses the configured limit alone.
+
 ## Runtime Compatibility
 
 - **Public summary endpoint**: `GET /lug/v1/manager/summary` remains mounted as a read-only alias for `GET /sisyphus/v1/manager/summary`.
